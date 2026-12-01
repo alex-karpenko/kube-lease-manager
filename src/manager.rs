@@ -913,11 +913,12 @@ impl LeaseManager {
     /// Run `fut`, but while we're the leader, not past the leadership deadline and not past its revocation
     /// (e.g. by a concurrent `release()`). `None` means `fut` was abandoned: the caller must re-check the leadership.
     async fn bounded<F: Future>(&self, fut: F) -> Option<F::Output> {
+        // Subscribe first, then read the deadline and check the leadership: a revocation or an earlier deadline
+        // before the subscription is seen by the read/check, a later one by the receiver.
+        let mut revocations = self.leadership.revocations();
         let Some(deadline) = self.deadline_if_leader() else {
             return Some(fut.await);
         };
-        // Subscribe first, then check: a revocation in between is seen by the check, a later one by the receiver.
-        let mut revocations = self.leadership.revocations();
         if !self.is_leader_now() {
             return None;
         }
@@ -938,8 +939,11 @@ impl LeaseManager {
 
 /// When to renew a leadership confirmed at `confirmed_at` until `deadline`, with the `requested` duration:
 /// `grace` before the deadline, with `grace` scaled down in proportion if the confirmed term is shorter than
-/// requested (e.g. the API server stored a shorter duration). The interval between renewals is then at least
-/// `term * (1 - grace / requested)`, which is positive since `grace < requested`.
+/// requested (e.g. the API server stored a shorter duration).
+///
+/// The interval between renewals is never shorter than `min(term / 2, requested - grace)`: the configured
+/// interval, but at most half of the confirmed term. Normal terms are unaffected; a shortened term
+/// (at least 1 s, as stored in whole seconds) is renewed at most twice per term.
 fn renew_at(confirmed_at: Instant, deadline: Instant, grace: Duration, requested: Duration) -> Instant {
     let term = deadline.saturating_duration_since(confirmed_at);
     let lead = if term >= requested || requested.is_zero() {
@@ -947,7 +951,9 @@ fn renew_at(confirmed_at: Instant, deadline: Instant, grace: Duration, requested
     } else {
         grace.mul_f64(term.as_secs_f64() / requested.as_secs_f64())
     };
-    deadline.checked_sub(lead.min(term)).unwrap_or(deadline)
+    let min_interval = (term / 2).min(requested.saturating_sub(grace));
+    let interval = term.saturating_sub(lead).max(min_interval).min(term);
+    confirmed_at.checked_add(interval).unwrap_or(deadline)
 }
 
 pub(crate) fn random_string(len: usize) -> String {
@@ -2606,6 +2612,88 @@ mod tests {
             }
         }
         assert_eq!(both_leaders_after, None, "A and B must never both report leadership");
+    }
+
+    /// Review round 5, #2: a pending `bounded()` must wake up when the deadline is moved earlier
+    /// (here by a renewal confirmed with a shorter term), not keep waiting for the old deadline.
+    #[tokio::test]
+    async fn bounded_wakes_up_when_deadline_moves_earlier() {
+        let params = LeaseParams::new("id", 10, 2);
+        let manager = LeaseManager::new(
+            unreachable_client().await,
+            "lease",
+            "namespace",
+            params,
+            LeaseCreateMode::Ignore,
+        )
+        .await
+        .unwrap();
+        let now = Instant::now();
+        manager.leadership.confirm("id", now, now + Duration::from_secs(60));
+        manager.is_leader.store(true, Ordering::Release);
+
+        let shorten = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = Instant::now();
+            manager.leadership.confirm("id", now, now + Duration::from_secs(1));
+        };
+        let bounded = tokio::time::timeout(
+            Duration::from_millis(500),
+            manager.bounded(std::future::pending::<()>()),
+        );
+        let (result, ()) = tokio::join!(bounded, shorten);
+        assert!(
+            matches!(result, Ok(None)),
+            "bounded() must wake up on the earlier deadline, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn renew_at_bounds_frequency_with_grace_close_to_duration() {
+        let confirmed_at = Instant::now();
+        let deadline = confirmed_at + Duration::from_secs(1);
+        let (grace, requested) = (Duration::from_secs(3599), Duration::from_secs(3600));
+        assert_eq!(
+            renew_at(confirmed_at, deadline, grace, requested),
+            confirmed_at + Duration::from_millis(500),
+            "at most two renewals per term"
+        );
+    }
+
+    /// Review round 5, #3: grace close to the requested duration (3,599 s of 3,600 s) and a stored duration of 1 s:
+    /// renewals must stay spaced out.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn renewals_stay_spaced_with_long_grace_and_shortened_stored_duration() {
+        const LEASE_NAME: &str = "renewals-stay-spaced-long-grace-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let mut managers = setup_custom_managers_vec(LEASE_NAME, 1, true, 3600, 3599).await;
+        let manager = managers.pop().unwrap();
+        let faults = manager.state.read().await.faults.clone();
+        for _ in 0..200 {
+            faults.on_patch(Fault::MapResponse(Box::new(|lease: &mut Lease| {
+                if let Some(spec) = lease.spec.as_mut() {
+                    spec.lease_duration_seconds = Some(1);
+                }
+            })));
+        }
+
+        let (mut rx, handle) = manager.watch().await;
+        assert!(wait_for_leadership(&mut rx, true, Duration::from_secs(10)).await);
+        let patches = faults.patch_calls();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let writes = faults.patch_calls() - patches;
+        let still_leader = *rx.borrow();
+
+        drop(rx);
+        let abort = handle.abort_handle();
+        if tokio::time::timeout(Duration::from_secs(5), handle).await.is_err() {
+            abort.abort();
+        }
+        // At most one renewal per half of the 1 s stored duration: ~6 in 3 s.
+        assert!(writes <= 8, "{writes} writes in 3 s: renewals must stay spaced out");
+        assert!(still_leader, "the leadership must be kept by the spaced renewals");
     }
 
     #[test]

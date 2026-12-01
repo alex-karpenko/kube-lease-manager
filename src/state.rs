@@ -26,9 +26,9 @@ pub(crate) struct LeaseState {
     pub(crate) holder: Option<String>,
     /// Time of the potential state expiration (monotonic), see [`contender_expiry`].
     pub(crate) expiry: Instant,
-    /// Last observed `(holderIdentity, renewTime)` pair: `observed_at` is reset only when it changes.
-    observed: Option<(Option<String>, Option<MicroTime>)>,
-    /// Monotonic time of the first observation of the current `observed` pair.
+    /// Last observed term of the lease: `observed_at` is reset only when it changes.
+    observed: Option<Observation>,
+    /// Monotonic time of the first observation of the current `observed` term.
     observed_at: Instant,
     /// Transitions count.
     transitions: i32,
@@ -69,6 +69,17 @@ pub enum LeaseStateError {
     /// Usually the root cause is a bug.
     #[error("inconsistent LeaseManager state detected: {0}")]
     InconsistentState(String),
+}
+
+/// What identifies a term of the lease for contenders: it changes on every acquisition (`leaseTransitions`),
+/// renewal (`renewTime`) and recreation of the Lease (`uid`), but not on unrelated writes (e.g. annotations),
+/// so an abandoned lease still expires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Observation {
+    uid: Option<String>,
+    holder: Option<String>,
+    renew_time: Option<MicroTime>,
+    transitions: Option<i32>,
 }
 
 /// Consistent point-in-time view of the local lease state, taken under a single lock guard.
@@ -148,12 +159,18 @@ impl Leadership {
     }
 
     /// Record that `identity` has confirmed the lease by its own write sent at `confirmed_at`, valid until `deadline`.
-    fn confirm(&self, identity: &str, confirmed_at: Instant, deadline: Instant) {
-        *self.inner() = Some(Confirmed {
+    /// A deadline earlier than the previous one is announced to the pending operations (like a revocation).
+    pub(crate) fn confirm(&self, identity: &str, confirmed_at: Instant, deadline: Instant) {
+        let mut inner = self.inner();
+        let earlier = inner.as_ref().is_some_and(|previous| deadline < previous.deadline);
+        *inner = Some(Confirmed {
             identity: identity.to_string(),
             confirmed_at,
             deadline,
         });
+        if earlier {
+            self.announce();
+        }
     }
 
     /// Forget the confirmed leadership.
@@ -333,13 +350,19 @@ impl LeaseState {
         // Always capture the latest resourceVersion for OCC patches (an empty one is as good as none).
         self.resource_version = lease.metadata.resource_version.filter(|rv| !rv.is_empty());
 
+        let uid = lease.metadata.uid;
         let spec = lease.spec.unwrap_or_else(|| {
             debug!(lease = %self.lease_name, "lease `spec` field is empty");
             Default::default()
         });
 
         let now_mono = Instant::now();
-        let observation = (spec.holder_identity.clone(), spec.renew_time.clone());
+        let observation = Observation {
+            uid,
+            holder: spec.holder_identity.clone(),
+            renew_time: spec.renew_time.clone(),
+            transitions: spec.lease_transitions,
+        };
         if self.observed.as_ref() != Some(&observation) {
             self.observed_at = now_mono;
         }
@@ -391,7 +414,7 @@ impl LeaseState {
         let now = Timestamp::now();
         // For a renewal, the renew time we've last observed: the new one must be strictly later.
         let previous_renew_time = if self.is_holder(&params.identity) {
-            self.observed.as_ref().and_then(|(_, renew)| renew.clone())
+            self.observed.as_ref().and_then(|observed| observed.renew_time.clone())
         } else {
             None
         };
@@ -575,7 +598,7 @@ impl LeaseState {
 }
 
 /// Expiry of a lease as seen by us: `observed_at + duration`, where `observed_at` is the monotonic time
-/// we first saw the current `(holderIdentity, renewTime)` pair (like client-go's `observedTime`).
+/// we first saw the current term of the lease (see [`Observation`]; like client-go's `observedTime`).
 ///
 /// The remote `renewTime` is compared for changes only, never with our wall clock, so clock skew between nodes
 /// and wall-clock steps (in either direction) can't make a live lease look expired. The price is that a lease
@@ -621,7 +644,8 @@ fn confirmed_deadline(
 
 /// Renew time for our own renewal: `now` at the microsecond precision of the stored `MicroTime`,
 /// but strictly later than the `previous` renew time. Contenders detect a renewal by a changed
-/// `(holderIdentity, renewTime)` pair, so a renewal must never repeat the previous value (e.g. after a clock step).
+/// `renewTime` (as part of the lease term, see [`Observation`]), so a renewal must never repeat the previous value
+/// (e.g. after a clock step).
 fn next_renew_time(now: Timestamp, previous: Option<Timestamp>) -> Timestamp {
     let now = Timestamp::from_microsecond(now.as_microsecond()).unwrap_or(now);
     match previous.and_then(|previous| {
@@ -1380,6 +1404,88 @@ mod tests {
         states[0].delete().await.unwrap();
     }
 
+    /// Review round 5, #1: B observes A's first term, then misses A's release and re-acquisition, and the server
+    /// stores the same renewTime for the new term. The new term (new `leaseTransitions`) must restart B's
+    /// observation: A keeps its full new term.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn missed_reacquisition_restarts_observation() {
+        const LEASE_NAME: &str = "missed-reacquisition-restarts-observation-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let (params, mut states) = setup_simple_leaders_vec(LEASE_NAME, 2, true).await;
+        states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
+        states[1].sync(LeaseLockOpts::Force).await.unwrap(); // B observes A's first term
+        let api = Api::<Lease>::namespaced(init().await, TEST_NAMESPACE);
+        let first_renew_time = api.get(LEASE_NAME).await.unwrap().spec.unwrap().renew_time.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        // A releases and re-acquires; the server keeps the first renewTime. B doesn't see any of it.
+        states[0].release(&params[0], LeaseLockOpts::Soft).await.unwrap();
+        let restore = api.clone();
+        states[0].faults.on_patch(Fault::After(Box::new(move |_lease: Lease| {
+            Box::pin(async move {
+                let patch = serde_json::json!({ "spec": { "renewTime": first_renew_time } });
+                restore
+                    .patch(LEASE_NAME, &PatchParams::default(), &Patch::Merge(&patch))
+                    .await
+                    .expect("restoring renewTime must succeed")
+            })
+        })));
+        states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
+        assert!(states[0].leadership.is_valid(&params[0].identity));
+
+        // B's next read shows the same holder and renewTime, but a new term: its observation must restart.
+        tokio::time::sleep(Duration::from_millis(700)).await; // > 2 s since B's first observation
+        let patches = states[1].faults.patch_calls();
+        states[1].lock(&params[1], LeaseLockOpts::Soft).await.unwrap();
+        assert_eq!(
+            states[1].faults.patch_calls() - patches,
+            0,
+            "B must not take over A's new term"
+        );
+        assert!(states[1].is_holder(&params[0].identity));
+        assert!(!states[1].is_expired());
+
+        states[0].delete().await.unwrap();
+    }
+
+    /// Review round 5, #1: a Lease deleted and recreated with an identical spec (new UID) restarts the observation.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn recreated_lease_restarts_observation() {
+        const LEASE_NAME: &str = "recreated-lease-restarts-observation-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let (params, mut states) = setup_simple_leaders_vec(LEASE_NAME, 2, true).await;
+        states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
+        states[1].sync(LeaseLockOpts::Force).await.unwrap();
+        let first_observed_at = states[1].observed_at;
+
+        // Recreate the Lease with the same spec.
+        let api = Api::<Lease>::namespaced(init().await, TEST_NAMESPACE);
+        let spec = api.get(LEASE_NAME).await.unwrap().spec;
+        api.delete(LEASE_NAME, &Default::default()).await.unwrap();
+        let recreated = Lease {
+            metadata: ObjectMeta {
+                name: Some(LEASE_NAME.to_string()),
+                ..Default::default()
+            },
+            spec,
+        };
+        api.create(&PostParams::default(), &recreated).await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        states[1].sync(LeaseLockOpts::Force).await.unwrap();
+        assert!(
+            states[1].observed_at > first_observed_at,
+            "a recreated Lease must restart the observation"
+        );
+
+        states[0].delete().await.unwrap();
+    }
+
     /// F-15: taking over an expired foreign lease is a single conditional write (no intermediate release).
     #[tokio::test]
     #[ignore = "needs docker"]
@@ -1418,7 +1524,7 @@ mod tests {
     }
 
     /// F-19: the observation time (base of the observation bound) is reset only when the
-    /// `(holderIdentity, renewTime)` pair changes, not on every sync or unrelated write.
+    /// term (holder, renewTime, leaseTransitions, uid) changes, not on every sync or unrelated write.
     #[tokio::test]
     #[ignore = "needs docker"]
     async fn observation_time_resets_only_when_holder_or_renew_time_changes() {
@@ -1632,6 +1738,27 @@ mod tests {
             .checked_add(k8s_openapi::jiff::SignedDuration::from_nanos(500))
             .unwrap();
         assert_eq!(next_renew_time(now, Some(micros(1_000_000))), micros(1_000_001));
+    }
+
+    /// Review round 5, #2: a confirmation with an earlier deadline (e.g. a renewal that the API server stored
+    /// with a shorter duration) is announced to the pending operations; a later one isn't.
+    #[test]
+    fn confirm_announces_an_earlier_deadline_only() {
+        let leadership = Leadership::default();
+        let t0 = Instant::now();
+        leadership.confirm("id", t0, t0 + Duration::from_secs(60));
+
+        let revocations = leadership.revocations();
+        leadership.confirm("id", t0, t0 + Duration::from_secs(90));
+        assert!(
+            !revocations.has_changed().unwrap(),
+            "a later deadline must not be announced"
+        );
+        leadership.confirm("id", t0, t0 + Duration::from_secs(1));
+        assert!(
+            revocations.has_changed().unwrap(),
+            "an earlier deadline must be announced"
+        );
     }
 
     #[test]
