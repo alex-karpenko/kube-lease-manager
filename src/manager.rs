@@ -832,20 +832,20 @@ impl LeaseManager {
 
         match snapshot.holder {
             Some(holder) if holder == self.params.identity => {
-                // We're the holder of the lock: renew it `grace` before our leadership deadline,
-                // or immediately if our own write hasn't confirmed it yet (e.g. after a restart with the same identity).
-                if let Some(deadline) = snapshot.leader_deadline {
-                    let renew_at = deadline
-                        .checked_sub(Duration::from_secs(self.params.grace))
-                        .unwrap_or_else(Instant::now);
-                    tokio::time::sleep_until(renew_at).await;
+                // We're the holder of the lock: renew it `grace` before our leadership deadline (scaled down if the
+                // confirmed term is shorter than requested), or immediately if our own write hasn't confirmed it yet
+                // (e.g. after a restart with the same identity).
+                if let Some((confirmed_at, deadline)) = snapshot.leader_term {
+                    let grace = Duration::from_secs(self.params.grace);
+                    let requested = Duration::from_secs(self.params.duration);
+                    tokio::time::sleep_until(renew_at(confirmed_at, deadline, grace, requested)).await;
                 }
 
                 debug!(identity = %self.params.identity, "renew own lease lock");
                 let mut state = self.state.write().await;
                 // The leadership may have changed while we were sleeping (e.g. a concurrent `release()`):
                 // renew only the leadership we planned to renew, so a release is never undone silently.
-                if self.leadership.deadline() != snapshot.leader_deadline {
+                if self.leadership.term() != snapshot.leader_term {
                     debug!(identity = %self.params.identity, "leadership has changed, skip the renewal");
                     return Ok(());
                 }
@@ -936,6 +936,20 @@ impl LeaseManager {
     }
 }
 
+/// When to renew a leadership confirmed at `confirmed_at` until `deadline`, with the `requested` duration:
+/// `grace` before the deadline, with `grace` scaled down in proportion if the confirmed term is shorter than
+/// requested (e.g. the API server stored a shorter duration). The interval between renewals is then at least
+/// `term * (1 - grace / requested)`, which is positive since `grace < requested`.
+fn renew_at(confirmed_at: Instant, deadline: Instant, grace: Duration, requested: Duration) -> Instant {
+    let term = deadline.saturating_duration_since(confirmed_at);
+    let lead = if term >= requested || requested.is_zero() {
+        grace
+    } else {
+        grace.mul_f64(term.as_secs_f64() / requested.as_secs_f64())
+    };
+    deadline.checked_sub(lead.min(term)).unwrap_or(deadline)
+}
+
 pub(crate) fn random_string(len: usize) -> String {
     let rand: String = rng().sample_iter(&Alphanumeric).take(len).map(char::from).collect();
     rand
@@ -953,7 +967,10 @@ mod tests {
     use k8s_openapi::{
         api::coordination::v1::Lease, apimachinery::pkg::apis::meta::v1::MicroTime, jiff::Timestamp, serde_json,
     };
-    use kube::{Api, api::DeleteParams};
+    use kube::{
+        Api,
+        api::{DeleteParams, Patch, PatchParams},
+    };
     use std::collections::HashSet;
     use tokio::{join, select};
 
@@ -2530,6 +2547,133 @@ mod tests {
         );
 
         manager.state.read().await.delete().await.unwrap();
+    }
+
+    /// Review round 4, #1: the API server keeps the previous `renewTime` on A's renewals. A must not extend
+    /// its leadership (contenders don't see a renewal), so A and B must never both report `true`.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn renewal_without_advanced_renew_time_does_not_extend_leadership() {
+        const LEASE_NAME: &str = "renewal-without-advanced-renew-time-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let client = init().await;
+        let mut managers = setup_simple_managers_vec(LEASE_NAME, 2, true).await;
+        let manager_b = managers.pop().unwrap();
+        let manager_a = managers.pop().unwrap();
+        let faults_a = manager_a.state.read().await.faults.clone();
+
+        let (mut rx_a, handle_a) = manager_a.watch().await;
+        assert!(wait_for_leadership(&mut rx_a, true, Duration::from_secs(10)).await);
+
+        // From now on, the server keeps A's first renewTime: each renewal is followed by a write restoring it.
+        let api = Api::<Lease>::namespaced(client, TEST_NAMESPACE);
+        let first_renew_time = api.get(LEASE_NAME).await.unwrap().spec.unwrap().renew_time.unwrap();
+        for _ in 0..50 {
+            let api = api.clone();
+            let renew_time = first_renew_time.clone();
+            faults_a.on_patch(Fault::After(Box::new(move |_lease: Lease| {
+                Box::pin(async move {
+                    let pp = PatchParams {
+                        field_manager: Some("external-writer".to_string()),
+                        ..Default::default()
+                    };
+                    let patch = serde_json::json!({ "spec": { "renewTime": renew_time } });
+                    api.patch(LEASE_NAME, &pp, &Patch::Merge(&patch))
+                        .await
+                        .expect("restoring renewTime must succeed")
+                })
+            })));
+        }
+
+        let (rx_b, handle_b) = manager_b.watch().await;
+        let started = tokio::time::Instant::now();
+        let mut both_leaders_after = None;
+        while started.elapsed() < Duration::from_secs(6) {
+            if *rx_a.borrow() && *rx_b.borrow() {
+                both_leaders_after = Some(started.elapsed());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        drop(rx_a);
+        drop(rx_b);
+        for handle in [handle_a, handle_b] {
+            let abort = handle.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(5), handle).await.is_err() {
+                abort.abort();
+            }
+        }
+        assert_eq!(both_leaders_after, None, "A and B must never both report leadership");
+    }
+
+    #[test]
+    fn renew_at_uses_grace_for_the_requested_term() {
+        let confirmed_at = Instant::now();
+        let deadline = confirmed_at + Duration::from_secs(10);
+        let (grace, requested) = (Duration::from_secs(2), Duration::from_secs(10));
+        assert_eq!(renew_at(confirmed_at, deadline, grace, requested), deadline - grace);
+        // Normal behaviour is unchanged even with a long grace.
+        let grace = Duration::from_secs(9);
+        assert_eq!(
+            renew_at(confirmed_at, deadline, grace, requested),
+            confirmed_at + Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn renew_at_scales_grace_with_a_shortened_term() {
+        let confirmed_at = Instant::now();
+        let deadline = confirmed_at + Duration::from_secs(1);
+        let (grace, requested) = (Duration::from_secs(1), Duration::from_secs(10));
+        assert_eq!(
+            renew_at(confirmed_at, deadline, grace, requested),
+            confirmed_at + Duration::from_millis(900)
+        );
+    }
+
+    #[test]
+    fn renew_at_is_not_before_confirmation() {
+        let confirmed_at = Instant::now();
+        let (grace, requested) = (Duration::from_secs(5), Duration::from_secs(10));
+        assert_eq!(renew_at(confirmed_at, confirmed_at, grace, requested), confirmed_at);
+    }
+
+    /// Review round 4, #2: with a stored duration (1 s) shorter than requested (10 s) and grace 1 s,
+    /// the renewals must stay spaced out instead of looping without a pause.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn renewals_stay_spaced_with_shortened_stored_duration() {
+        const LEASE_NAME: &str = "renewals-stay-spaced-shortened-duration-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let mut managers = setup_custom_managers_vec(LEASE_NAME, 1, true, 10, 1).await;
+        let manager = managers.pop().unwrap();
+        let faults = manager.state.read().await.faults.clone();
+        for _ in 0..200 {
+            faults.on_patch(Fault::MapResponse(Box::new(|lease: &mut Lease| {
+                if let Some(spec) = lease.spec.as_mut() {
+                    spec.lease_duration_seconds = Some(1);
+                }
+            })));
+        }
+
+        let (mut rx, handle) = manager.watch().await;
+        assert!(wait_for_leadership(&mut rx, true, Duration::from_secs(10)).await);
+        let patches = faults.patch_calls();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let writes = faults.patch_calls() - patches;
+        let still_leader = *rx.borrow();
+
+        drop(rx);
+        let abort = handle.abort_handle();
+        if tokio::time::timeout(Duration::from_secs(5), handle).await.is_err() {
+            abort.abort();
+        }
+        // One renewal per ~0.9 s (grace scaled to the 1 s stored duration): ~4 in 3 s.
+        assert!(writes <= 8, "{writes} writes in 3 s: renewals must stay spaced out");
+        assert!(still_leader, "the leadership must be kept by the spaced renewals");
     }
 
     /// Review round 2, #5a: `release()` of a Lease deleted before the release starts counts as released.

@@ -80,8 +80,8 @@ pub(crate) struct LeaseSnapshot {
     pub(crate) expired: bool,
     /// Time of the potential state expiration (monotonic).
     pub(crate) expiry: Instant,
-    /// Monotonic end of our leadership, see [`Leadership`].
-    pub(crate) leader_deadline: Option<Instant>,
+    /// Our confirmed leadership term `(confirmed_at, deadline)`, see [`Leadership`].
+    pub(crate) leader_term: Option<(Instant, Instant)>,
 }
 
 /// Our confirmed leadership: the identity that holds the lease and the monotonic end of its leadership,
@@ -103,9 +103,20 @@ pub(crate) struct LeaseSnapshot {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Leadership(Arc<LeadershipInner>);
 
+/// Leadership confirmed by our own write.
+#[derive(Debug)]
+struct Confirmed {
+    /// Identity that holds the lease.
+    identity: String,
+    /// Moment right before the confirming write was sent.
+    confirmed_at: Instant,
+    /// End of the leadership.
+    deadline: Instant,
+}
+
 #[derive(Debug)]
 struct LeadershipInner {
-    confirmed: Mutex<Option<(String, Instant)>>,
+    confirmed: Mutex<Option<Confirmed>>,
     revocations: tokio::sync::watch::Sender<u64>,
 }
 
@@ -119,21 +130,30 @@ impl Default for LeadershipInner {
 }
 
 impl Leadership {
-    fn inner(&self) -> std::sync::MutexGuard<'_, Option<(String, Instant)>> {
+    fn inner(&self) -> std::sync::MutexGuard<'_, Option<Confirmed>> {
         // The guarded value is always consistent, so a poisoned lock is safe to use.
         self.0.confirmed.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Announce a revocation or a shortened deadline to the pending operations.
+    fn announce(&self) {
+        self.0.revocations.send_modify(|count| *count = count.wrapping_add(1));
+    }
+
     /// Clear the confirmed leadership (if any) and announce the revocation.
-    fn clear(&self, inner: &mut Option<(String, Instant)>) {
+    fn clear(&self, inner: &mut Option<Confirmed>) {
         if inner.take().is_some() {
-            self.0.revocations.send_modify(|count| *count = count.wrapping_add(1));
+            self.announce();
         }
     }
 
-    /// Record that `identity` has confirmed the lease by its own write, valid until `deadline`.
-    fn confirm(&self, identity: &str, deadline: Instant) {
-        *self.inner() = Some((identity.to_string(), deadline));
+    /// Record that `identity` has confirmed the lease by its own write sent at `confirmed_at`, valid until `deadline`.
+    fn confirm(&self, identity: &str, confirmed_at: Instant, deadline: Instant) {
+        *self.inner() = Some(Confirmed {
+            identity: identity.to_string(),
+            confirmed_at,
+            deadline,
+        });
     }
 
     /// Forget the confirmed leadership.
@@ -142,29 +162,51 @@ impl Leadership {
         self.clear(&mut inner);
     }
 
-    /// Forget the confirmed leadership unless the lease is (still) held by the same identity.
-    fn revoke_unless_held_by(&self, holder: Option<&str>) {
+    /// Apply an observed record of the lease (`holder`, whether it has a renew time, its stored duration).
+    /// An observation can only shorten or end our leadership, never extend it:
+    /// - another holder, no renew time or no valid duration: revoke;
+    /// - a stored duration shorter than confirmed: cap the deadline at `confirmed_at + duration`,
+    ///   since contenders time out on what is stored.
+    fn observe(&self, holder: Option<&str>, has_renew_time: bool, duration: Option<Duration>) {
         let mut inner = self.inner();
-        if inner.as_ref().map(|(identity, _)| Some(identity.as_str())) != Some(holder) {
-            self.clear(&mut inner);
+        let Some(confirmed) = inner.as_mut() else {
+            return;
+        };
+        match duration {
+            Some(duration) if holder == Some(confirmed.identity.as_str()) && has_renew_time => {
+                if let Some(capped) = confirmed.confirmed_at.checked_add(duration)
+                    && capped < confirmed.deadline
+                {
+                    confirmed.deadline = capped;
+                    self.announce();
+                }
+            }
+            _ => self.clear(&mut inner),
         }
     }
 
-    /// Subscribe to revocations: the receiver's `changed()` completes on the next revocation.
+    /// Subscribe to revocations (and shortened deadlines): the receiver's `changed()` completes on the next one.
     pub(crate) fn revocations(&self) -> tokio::sync::watch::Receiver<u64> {
         self.0.revocations.subscribe()
     }
 
+    /// Term `(confirmed_at, deadline)` of the confirmed leadership, if any.
+    pub(crate) fn term(&self) -> Option<(Instant, Instant)> {
+        self.inner()
+            .as_ref()
+            .map(|confirmed| (confirmed.confirmed_at, confirmed.deadline))
+    }
+
     /// Deadline of the confirmed leadership, if any.
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.inner().as_ref().map(|(_, deadline)| *deadline)
+        self.inner().as_ref().map(|confirmed| confirmed.deadline)
     }
 
     /// Whether `identity` holds a confirmed leadership whose deadline hasn't passed.
     pub(crate) fn is_valid(&self, identity: &str) -> bool {
         self.inner()
             .as_ref()
-            .is_some_and(|(holder, deadline)| holder == identity && Instant::now() < *deadline)
+            .is_some_and(|confirmed| confirmed.identity == identity && Instant::now() < confirmed.deadline)
     }
 }
 
@@ -230,7 +272,7 @@ impl LeaseState {
             holder: self.holder.clone(),
             expired: self.is_expired(),
             expiry: self.expiry,
-            leader_deadline: self.leadership.deadline(),
+            leader_term: self.leadership.term(),
         }
     }
 
@@ -296,9 +338,6 @@ impl LeaseState {
             Default::default()
         });
 
-        // Somebody else (or nobody) holds the lease now: our leadership, if any, is over.
-        self.leadership.revoke_unless_held_by(spec.holder_identity.as_deref());
-
         let now_mono = Instant::now();
         let observation = (spec.holder_identity.clone(), spec.renew_time.clone());
         if self.observed.as_ref() != Some(&observation) {
@@ -311,6 +350,10 @@ impl LeaseState {
             .and_then(|d| u64::try_from(d).ok())
             .filter(|d| *d > 0)
             .map(Duration::from_secs);
+        // An observed record can only shorten or end our leadership (e.g. somebody else holds the lease now).
+        self.leadership
+            .observe(spec.holder_identity.as_deref(), spec.renew_time.is_some(), duration);
+
         self.expiry = match (&spec.renew_time, duration) {
             (Some(_), Some(duration)) => contender_expiry(self.observed_at, duration),
             _ => now_mono,
@@ -346,13 +389,15 @@ impl LeaseState {
         self.sync(opts).await?;
 
         let now = Timestamp::now();
+        // For a renewal, the renew time we've last observed: the new one must be strictly later.
+        let previous_renew_time = if self.is_holder(&params.identity) {
+            self.observed.as_ref().and_then(|(_, renew)| renew.clone())
+        } else {
+            None
+        };
         let patch = if self.is_holder(&params.identity) {
             trace!("update our own lease");
-            let previous = self
-                .observed
-                .as_ref()
-                .and_then(|(_, renew)| renew.as_ref())
-                .map(|renew| renew.0);
+            let previous = previous_renew_time.as_ref().map(|renew| renew.0);
             renew_patch(self.observed_rv()?, next_renew_time(now, previous), params.duration)
         } else if !self.is_locked() || self.is_expired() || opts == LeaseLockOpts::Force {
             // Acquire an orphaned or expired lease (or force re-lock a locked one) atomically in a single
@@ -380,9 +425,15 @@ impl LeaseState {
         let t0 = Instant::now();
         let lease = self.write(params, &patch).await?;
         // Confirm the leadership by what the API server has actually stored, not by what we've requested.
-        let deadline = confirmed_deadline(t0, Duration::from_secs(params.duration), &lease, &params.identity);
+        let deadline = confirmed_deadline(
+            t0,
+            Duration::from_secs(params.duration),
+            &lease,
+            &params.identity,
+            previous_renew_time.as_ref(),
+        );
         match deadline {
-            Some(deadline) => self.leadership.confirm(&params.identity, deadline),
+            Some(deadline) => self.leadership.confirm(&params.identity, t0, deadline),
             None => self.leadership.revoke(),
         }
         self.apply_lease(lease);
@@ -435,7 +486,7 @@ impl LeaseState {
             None => self.api.patch(&self.lease_name, &params, patch).await,
         };
         #[cfg(test)]
-        let result = self.faults.after_patch(result);
+        let result = self.faults.after_patch(result).await;
 
         match result {
             Ok(lease) => Ok(normalize(lease)),
@@ -543,9 +594,21 @@ pub(crate) fn contender_expiry(observed_at: Instant, duration: Duration) -> Inst
 /// `t0 + min(requested, stored duration)`, but only if the response shows `identity` as the holder
 /// with a renew time and a positive duration. The API server (e.g. a mutating admission webhook) may store
 /// something else than we've requested, and contenders time out on what is stored.
-fn confirmed_deadline(t0: Instant, requested: Duration, response: &Lease, identity: &str) -> Option<Instant> {
+fn confirmed_deadline(
+    t0: Instant,
+    requested: Duration,
+    response: &Lease,
+    identity: &str,
+    previous_renew_time: Option<&MicroTime>,
+) -> Option<Instant> {
     let spec = response.spec.as_ref()?;
-    if spec.holder_identity.as_deref() != Some(identity) || spec.renew_time.is_none() {
+    if spec.holder_identity.as_deref() != Some(identity) {
+        return None;
+    }
+    // Contenders detect a renewal only by a changed renewTime: a renewal that hasn't advanced it
+    // (e.g. the server kept the previous value) is invisible to them and must not extend our leadership.
+    let renew_time = spec.renew_time.as_ref()?;
+    if previous_renew_time.is_some_and(|previous| renew_time.0 <= previous.0) {
         return None;
     }
     let stored = spec
@@ -1418,7 +1481,7 @@ mod tests {
     fn confirmed_deadline_uses_requested_duration() {
         let t0 = Instant::now();
         let response = lease_response(Some("id"), true, Some(10));
-        let deadline = confirmed_deadline(t0, Duration::from_secs(10), &response, "id");
+        let deadline = confirmed_deadline(t0, Duration::from_secs(10), &response, "id", None);
         assert_eq!(deadline, Some(t0 + Duration::from_secs(10)));
     }
 
@@ -1426,7 +1489,7 @@ mod tests {
     fn confirmed_deadline_is_capped_by_stored_duration() {
         let t0 = Instant::now();
         let response = lease_response(Some("id"), true, Some(1));
-        let deadline = confirmed_deadline(t0, Duration::from_secs(10), &response, "id");
+        let deadline = confirmed_deadline(t0, Duration::from_secs(10), &response, "id", None);
         assert_eq!(deadline, Some(t0 + Duration::from_secs(1)));
     }
 
@@ -1442,10 +1505,95 @@ mod tests {
             (lease_response(Some("id"), true, Some(0)), "zero duration"),
             (lease_response(Some("id"), true, Some(-5)), "negative duration"),
         ] {
-            assert_eq!(confirmed_deadline(t0, requested, &response, "id"), None, "{case}");
+            assert_eq!(confirmed_deadline(t0, requested, &response, "id", None), None, "{case}");
         }
         let no_spec = Lease::default();
-        assert_eq!(confirmed_deadline(t0, requested, &no_spec, "id"), None, "no spec");
+        assert_eq!(confirmed_deadline(t0, requested, &no_spec, "id", None), None, "no spec");
+    }
+
+    #[test]
+    fn confirmed_deadline_requires_advanced_renew_time_on_renewal() {
+        let t0 = Instant::now();
+        let requested = Duration::from_secs(10);
+        let response = lease_response(Some("id"), true, Some(10));
+        let returned = response.spec.as_ref().unwrap().renew_time.clone().unwrap();
+        let earlier = MicroTime(returned.0 - k8s_openapi::jiff::SignedDuration::from_micros(1));
+        let later = MicroTime(returned.0 + k8s_openapi::jiff::SignedDuration::from_micros(1));
+
+        assert_eq!(
+            confirmed_deadline(t0, requested, &response, "id", Some(&earlier)),
+            Some(t0 + requested),
+            "advanced renewTime confirms the renewal"
+        );
+        assert_eq!(
+            confirmed_deadline(t0, requested, &response, "id", Some(&returned)),
+            None,
+            "unchanged renewTime must not confirm the renewal"
+        );
+        assert_eq!(
+            confirmed_deadline(t0, requested, &response, "id", Some(&later)),
+            None,
+            "earlier renewTime must not confirm the renewal"
+        );
+    }
+
+    /// Review round 4, #3: a read that shows us as the holder with a shorter stored duration shortens
+    /// our leadership (contenders time out on the stored duration); a read never extends it.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn read_with_shorter_stored_duration_caps_leadership() {
+        const LEASE_NAME: &str = "read-with-shorter-stored-duration-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let (params, mut states) = setup_simple_leaders_vec(LEASE_NAME, 1, true).await;
+        states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
+        let confirmed = states[0].leadership.deadline().unwrap();
+
+        let api = Api::<Lease>::namespaced(init().await, TEST_NAMESPACE);
+        let patch = serde_json::json!({ "spec": { "leaseDurationSeconds": 1 } });
+        api.patch(LEASE_NAME, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+            .unwrap();
+        states[0].sync(LeaseLockOpts::Force).await.unwrap();
+
+        let capped = states[0]
+            .leadership
+            .deadline()
+            .expect("leadership must be kept, but shortened");
+        assert_eq!(
+            confirmed - capped,
+            Duration::from_secs(1),
+            "deadline must be capped at t0 + 1 s"
+        );
+
+        states[0].delete().await.unwrap();
+    }
+
+    /// Review round 4, #3: a read that shows us as the holder without a renewTime revokes our leadership.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn read_without_renew_time_revokes_leadership() {
+        const LEASE_NAME: &str = "read-without-renew-time-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let (params, mut states) = setup_simple_leaders_vec(LEASE_NAME, 1, true).await;
+        states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
+        assert!(states[0].leadership.is_valid(&params[0].identity));
+
+        let api = Api::<Lease>::namespaced(init().await, TEST_NAMESPACE);
+        let patch = serde_json::json!({ "spec": { "renewTime": null } });
+        api.patch(LEASE_NAME, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+            .unwrap();
+        states[0].sync(LeaseLockOpts::Force).await.unwrap();
+
+        assert!(states[0].is_holder(&params[0].identity));
+        assert!(
+            !states[0].leadership.is_valid(&params[0].identity),
+            "leadership must be revoked"
+        );
+
+        states[0].delete().await.unwrap();
     }
 
     fn micros(us: i64) -> Timestamp {
