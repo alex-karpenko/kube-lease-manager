@@ -5,7 +5,6 @@
 //! (e.g. a concurrent write by another client) right before the real call is made.
 //! This makes conflict and error paths deterministic against a real API server.
 
-use crate::state::LeaseStateError;
 use k8s_openapi::{api::coordination::v1::Lease, serde_json};
 use kube::{
     Api, Client,
@@ -28,7 +27,7 @@ pub(crate) type Hook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Sen
 pub(crate) enum Fault {
     /// Consume a slot and perform the real call unchanged.
     Pass,
-    /// Return a synthetic `409 Conflict` (as `LockConflict` for patches) without calling the API.
+    /// Return a synthetic `409 Conflict` without calling the API.
     Conflict,
     /// Return a synthetic `kube::Error::Api` with this code/reason without calling the API.
     Status { code: u16, reason: &'static str },
@@ -106,36 +105,34 @@ impl Faults {
     }
 
     /// Count a `patch()` call and apply the next queued fault, if any.
-    /// `Some(err)` means: return this error instead of calling the API.
-    pub(crate) async fn intercept_patch(&self) -> Option<LeaseStateError> {
+    /// `Some(err)` means: treat this error as the API response instead of calling the API
+    /// (it goes through the same error mapping as a real response).
+    pub(crate) async fn intercept_patch(&self) -> Option<kube::Error> {
         let fault = {
             let mut inner = self.inner.lock().unwrap();
             inner.patch_calls += 1;
             inner.patch.pop_front()
         };
-        let result = Self::apply(fault, LeaseStateError::LockConflict).await;
-        if matches!(result, Some(LeaseStateError::LockConflict)) {
-            self.record_conflict();
-        }
-        result
+        Self::apply(fault).await
     }
 
     /// Count a `get()` call and apply the next queued fault, if any.
-    /// `Some(err)` means: return this error instead of calling the API.
-    pub(crate) async fn intercept_get(&self) -> Option<LeaseStateError> {
+    /// `Some(err)` means: treat this error as the API response instead of calling the API
+    /// (it goes through the same error mapping as a real response).
+    pub(crate) async fn intercept_get(&self) -> Option<kube::Error> {
         let fault = {
             let mut inner = self.inner.lock().unwrap();
             inner.get_calls += 1;
             inner.get.pop_front()
         };
-        Self::apply(fault, status_error(409, "Conflict")).await
+        Self::apply(fault).await
     }
 
-    async fn apply(fault: Option<Fault>, conflict: LeaseStateError) -> Option<LeaseStateError> {
+    async fn apply(fault: Option<Fault>) -> Option<kube::Error> {
         match fault? {
             Fault::Pass => None,
-            Fault::Conflict => Some(conflict),
-            Fault::Status { code, reason } => Some(status_error(code, reason)),
+            Fault::Conflict => Some(api_error(409, "Conflict")),
+            Fault::Status { code, reason } => Some(api_error(code, reason)),
             Fault::Before(hook) => {
                 hook().await;
                 None
@@ -148,15 +145,15 @@ impl Faults {
     }
 }
 
-/// Build a `LeaseStateError::KubeError(kube::Error::Api(..))` with the specified code and reason.
-pub(crate) fn status_error(code: u16, reason: &str) -> LeaseStateError {
+/// Build a `kube::Error::Api(..)` with the specified code and reason.
+pub(crate) fn api_error(code: u16, reason: &str) -> kube::Error {
     let status = kube::core::Status {
         code,
         reason: reason.to_string(),
         message: format!("injected fault: {code} {reason}"),
         ..Default::default()
     };
-    LeaseStateError::KubeError(kube::Error::Api(Box::new(status)))
+    kube::Error::Api(Box::new(status))
 }
 
 /// Hook that applies a Merge patch to the lease using a separate "external" field manager,

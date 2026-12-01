@@ -22,7 +22,7 @@
 //!   so concurrent lock attempts based on the same state can't both succeed.
 //! * Leadership is time-bounded: a leader reports the loss of the lock when it can't confirm it in time,
 //!   even if the Kubernetes API is unreachable.
-//! * Tolerates configurable time skew between nodes of the Kubernetes cluster.
+//! * Robust to clock skew and clock steps between nodes of the Kubernetes cluster.
 //! * Behavioral parameters of the lease manager are easily and flexibly configurable.
 //! * Uses well-known and highly appreciated [kube](https://crates.io/crates/kube)
 //!   and [Tokio](https://crates.io/crates/tokio)
@@ -62,9 +62,11 @@
 //! * A leader stays a leader only for `duration` after its last successful renewal, measured by a monotonic clock.
 //!   When it can't renew in time (API errors, conflicts, hanging requests, a deleted Lease), it reports `false`
 //!   by that deadline.
-//! * Other managers consider a lease expired only after `renewTime + duration + grace` by their own clock,
-//!   and never later than `duration` after they last saw the lease change, so a clock skew between nodes
-//!   below `grace` doesn't lead to overlapping locks.
+//! * Other managers consider a lease expired only after they've watched it unchanged for a full `duration`,
+//!   measured by their own monotonic clock (like client-go's leader election).
+//!   Lease timestamps are never compared with local wall clocks, so clock skew between nodes and clock steps
+//!   don't lead to overlapping locks. As a consequence, a newly started manager waits up to `duration`
+//!   before taking over a lease abandoned earlier.
 //! * The guarantees hold when all writers of the Lease use this protocol,
 //!   see [upgrading from versions before 0.14.0](#upgrading-from-versions-before-0140).
 //!
@@ -105,9 +107,6 @@
 //!   The default value provided by `LeaseParams` is 30 seconds and may be configured.
 //! * _grace_: to avoid flapping losses of lock, the actual leaseholder renews its lock
 //!   `grace` seconds before the end of its `duration` interval.
-//!   The same interval is a clock skew margin: other managers wait additional `grace` seconds
-//!   after the lease expiration (by their own clock) before taking the lock over,
-//!   so a time synchronization skew between nodes below `grace` doesn't lead to overlapping locks.
 //!   The default value provided by `LeaseParams` is 5 seconds and may be configured.
 //! * _field_manager_:
 //!   identifier of the Kubernetes [field manager](https://kubernetes.io/docs/reference/using-api/server-side-apply/#managers)

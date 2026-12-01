@@ -1,7 +1,7 @@
 use crate::{
     LeaseManagerError,
     backoff::{BackoffSleep, DurationFloat},
-    state::{LeaseLockOpts, LeaseState, LeaseStateError},
+    state::{Leadership, LeaseLockOpts, LeaseState, LeaseStateError},
 };
 use kube::Client;
 use rand::{RngExt, distr::Alphanumeric, rng};
@@ -51,9 +51,6 @@ const WATCHER_BACKOFF_MULT: DurationFloat = 2.0;
 ///   The default value provided by `LeaseParams` is 30 seconds and may be configured.
 /// * _grace_: to avoid flapping losses of lock, the actual leaseholder renews its lock
 ///   `grace` seconds before the end of its `duration` interval.
-///   The same interval is a clock skew margin: other managers wait additional `grace` seconds
-///   after the lease expiration (by their own clock) before taking the lock over,
-///   so a time synchronization skew between nodes below `grace` doesn't lead to overlapping locks.
 ///   The default value provided by `LeaseParams` is 5 seconds and may be configured.
 /// * _field_manager_:
 ///   identifier of the Kubernetes [field manager](https://kubernetes.io/docs/reference/using-api/server-side-apply/#managers)
@@ -75,7 +72,7 @@ pub struct LeaseParams {
     pub(crate) identity: String,
     /// Duration of lease lock.
     pub(crate) duration: DurationSeconds,
-    /// Period of time to renew lease lock before it expires; also the tolerated clock skew for takeover.
+    /// Period of time to renew lease lock before it expires.
     pub(crate) grace: DurationSeconds,
     /// Field manager.
     field_manager: String,
@@ -182,37 +179,43 @@ pub enum LeaseCreateMode {
 ///        .await?;
 ///
 ///    // Start manager in watching mode and get back status channel and task handler.
-///    let (mut channel, _task) = manager.watch().await;
+///    let (mut channel, task) = manager.watch().await;
 ///
 ///    // Watch on the channel for lock state changes.
-///
 ///    let mut my_work_task: Option<JoinHandle<()>> = None;
 ///
-///    // Try to keep out task running as long as possible.
-///    // Restart it when the lock is ours.
+///    // Try to keep our task running as long as possible.
+///    // Start it when the lock is ours, stop it when the lock is lost.
 ///    loop {
-///        // Wait for the change of the lock
-///        let _ = channel.changed();
+///        // Wait for the change of the lock; exit if the watcher has finished (the channel is closed).
+///        if channel.changed().await.is_err() {
+///            break;
+///        }
 ///        // And grab the state
 ///        let lock_state = *channel.borrow_and_update();
 ///
 ///        if lock_state {
-///            // Do something useful as a leader
-///            println!("Got luck! Run our exclusive work...");
-///            my_work_task = Some(tokio::spawn(Box::pin(do_work())));
+///            // Do something useful as a leader (unless it's running already)
+///            if my_work_task.is_none() {
+///                println!("Got luck! Run our exclusive work...");
+///                my_work_task = Some(tokio::spawn(do_work()));
+///            }
 ///        } else {
 ///            println!("Lost the lease lock! Lets wait for the next one...");
 ///            // Abort a running task (or use something more sophisticated to gracefully stop it)
-///            if let Some(task) = &my_work_task {
+///            if let Some(task) = my_work_task.take() {
 ///                task.abort();
 ///            }
-///            my_work_task = None;
 ///        }
 ///    }
 ///
-///    // Explicitly close the control channel. But actually, this is an unreachable part die to the endless loop above.
-///    // drop(channel);
-///    // let _manager = tokio::join!(task).0.unwrap()?;
+///    // The watcher has finished: stop our work and get the manager (or its error) back.
+///    if let Some(task) = my_work_task.take() {
+///        task.abort();
+///    }
+///    let _manager = task.await.expect("watcher task panicked")?;
+///
+///    Ok(())
 /// }
 ///
 /// async fn do_work() {
@@ -300,6 +303,8 @@ pub struct LeaseManager {
     state: RwLock<LeaseState>,
     /// Is current identity set as leader now.
     is_leader: AtomicBool,
+    /// Our confirmed leadership, readable without the state lock (shared with the state).
+    leadership: Leadership,
 }
 
 impl LeaseParams {
@@ -517,8 +522,7 @@ impl LeaseManagerBuilder {
         }
     }
 
-    /// Updates lease grace period parameter: the holder renews its lock this many seconds before it expires,
-    /// and other managers wait this many seconds after its expiration (by their own clock) before taking it over.
+    /// Updates lease grace period parameter: the holder renews its lock this many seconds before it expires.
     ///
     /// Default is [5 seconds](DEFAULT_LEASE_GRACE_SECONDS).
     ///
@@ -559,15 +563,11 @@ impl LeaseManager {
         params: LeaseParams,
         create_mode: LeaseCreateMode,
     ) -> Result<Self> {
-        // Tolerate a holder clock running behind ours by up to `grace` before considering its lease expired.
-        let skew_margin = Duration::from_secs(params.grace);
+        let state = LeaseState::new(client, lease_name.into(), &namespace.into(), create_mode).await?;
         let manager = Self {
             params,
-            state: RwLock::new(
-                LeaseState::new(client, lease_name.into(), &namespace.into(), create_mode)
-                    .await?
-                    .with_skew_margin(skew_margin),
-            ),
+            leadership: state.leadership.clone(),
+            state: RwLock::new(state),
             is_leader: AtomicBool::new(false),
         };
 
@@ -586,7 +586,11 @@ impl LeaseManager {
     ///
     /// See [`more details and examples`](LeaseManager#fully-automated-way) about this method and approach.
     pub async fn watch(self) -> (tokio::sync::watch::Receiver<bool>, JoinHandle<Result<LeaseManager>>) {
-        let (sender, receiver) = tokio::sync::watch::channel(self.is_leader.load(Ordering::Relaxed));
+        // Start from the current leadership, not the last published one: it may have changed since then
+        // (e.g. after a `release()`), and the caller may act on the initial value right away.
+        let is_leader = self.is_leader_now();
+        self.is_leader.store(is_leader, Ordering::Release);
+        let (sender, receiver) = tokio::sync::watch::channel(is_leader);
         let watcher = async move {
             debug!(params = ?self.params, "starting watch loop");
 
@@ -649,6 +653,8 @@ impl LeaseManager {
     /// Returns own status of the leader lock as soon as it was changed (acquired or released).
     /// If the leader can't renew its lock in time (e.g. the Kubernetes API is unreachable),
     /// it returns `false` at the end of the lease `duration` after the last successful renewal.
+    /// If the Lease is deleted while we're the leader, it returns `false` as soon as the absence is confirmed;
+    /// the [`NonexistentLease`](LeaseManagerError::NonexistentLease) error is returned by the next call.
     ///
     /// See [`detailed explanation and examples`](LeaseManager#partially-manual-approach).
     ///
@@ -663,7 +669,7 @@ impl LeaseManager {
 
         loop {
             // Publish any leadership change before doing I/O: the deadline may have passed already.
-            if let Some(is_leader) = self.publish_leadership_change().await {
+            if let Some(is_leader) = self.publish_leadership_change() {
                 return Ok(is_leader);
             }
 
@@ -675,10 +681,11 @@ impl LeaseManager {
                 .bounded(async { self.state.write().await.sync(LeaseLockOpts::Soft).await })
                 .await
             {
-                Some(result) => result?,
+                Some(Ok(())) => {}
+                Some(Err(err)) => return self.loss_or_error(err),
                 None => continue,
             }
-            if let Some(is_leader) = self.publish_leadership_change().await {
+            if let Some(is_leader) = self.publish_leadership_change() {
                 return Ok(is_leader);
             }
 
@@ -698,16 +705,17 @@ impl LeaseManager {
                         .bounded(async { self.state.write().await.sync(LeaseLockOpts::Force).await })
                         .await;
                     match refresh {
-                        Some(result) => result?,
+                        Some(Ok(())) => {}
+                        Some(Err(err)) => return self.loss_or_error(err),
                         None => continue,
                     }
                     // If leadership has changed, report it right away (at the top of the loop), without backoff.
-                    if self.is_leader.load(Ordering::Acquire) != self.is_leader_now().await {
+                    if self.is_leader.load(Ordering::Acquire) != self.is_leader_now() {
                         continue;
                     }
                     let _ = self.bounded(backoff.sleep()).await;
                 }
-                Err(err) => return Err(LeaseManagerError::from(err)),
+                Err(err) => return self.loss_or_error(err),
             }
         }
     }
@@ -737,42 +745,60 @@ impl LeaseManager {
         // after one lease duration give up and let the lease expire by itself.
         let give_up_at = Instant::now() + Duration::from_secs(self.params.duration);
 
+        // After the first conflict, every further step (refresh, retry) is bounded by `give_up_at` as a whole,
+        // including API calls that stall.
+        let give_up = || {
+            warn!(
+                identity = %self.params.identity,
+                "giving up releasing the lease after persistent conflicts, it will expire by itself"
+            );
+            Ok(())
+        };
+        let mut conflicted = false;
+
         loop {
             // Bind the result before matching so the write guard is dropped at the semicolon.
             // If we matched directly on `self.state.write().await.release(...)`, Rust would keep
             // the temporary guard alive for the entire match expression, deadlocking when the
             // LockConflict arm tries to reacquire the same write lock.
-            let result = self
-                .state
-                .write()
-                .await
-                .release(&self.params, LeaseLockOpts::Soft)
-                .await;
+            let attempt = async {
+                self.state
+                    .write()
+                    .await
+                    .release(&self.params, LeaseLockOpts::Soft)
+                    .await
+            };
+            let result = if conflicted {
+                match tokio::time::timeout_at(give_up_at, attempt).await {
+                    Ok(result) => result,
+                    Err(_) => return give_up(),
+                }
+            } else {
+                attempt.await
+            };
             match result {
-                Ok(()) => return Ok(()),
+                // An absent Lease (on the initial read or on the PATCH) counts as released.
+                Ok(()) | Err(LeaseStateError::NonexistentLease(_)) => return Ok(()),
                 Err(LeaseStateError::LockConflict) => {
+                    conflicted = true;
                     // A 409 means somebody patched the lease between our pre-release sync and the patch.
                     // Re-sync to see the current holder: if we are no longer the holder (or the lease is gone),
                     // the release goal is already achieved.
-                    {
+                    let refresh = async {
                         let mut state = self.state.write().await;
-                        match state.sync(LeaseLockOpts::Force).await {
-                            Ok(()) => {}
-                            Err(LeaseStateError::NonexistentLease(_)) => return Ok(()),
-                            Err(err) => return Err(err.into()),
-                        }
-                        if !state.is_holder(&self.params.identity) {
-                            return Ok(());
-                        }
+                        state.sync(LeaseLockOpts::Force).await?;
+                        Ok::<_, LeaseStateError>(state.is_holder(&self.params.identity))
+                    };
+                    match tokio::time::timeout_at(give_up_at, refresh).await {
+                        Ok(Ok(true)) => {}
+                        Ok(Ok(false)) | Ok(Err(LeaseStateError::NonexistentLease(_))) => return Ok(()),
+                        Ok(Err(err)) => return Err(err.into()),
+                        Err(_) => return give_up(),
                     }
 
                     let remaining = give_up_at.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
-                        warn!(
-                            identity = %self.params.identity,
-                            "giving up releasing the lease after persistent conflicts, it will expire by itself"
-                        );
-                        return Ok(());
+                        return give_up();
                     }
                     tokio::time::sleep(backoff.next().min(remaining)).await;
                 }
@@ -821,13 +847,14 @@ impl LeaseManager {
     }
 
     /// Current leadership: we hold the lease and our own write confirmed it within the last lease duration.
-    async fn is_leader_now(&self) -> bool {
-        self.state.read().await.is_leader_valid(&self.params.identity)
+    /// It doesn't wait for the state lock: a stalled API call can't delay the leadership checks.
+    fn is_leader_now(&self) -> bool {
+        self.leadership.is_valid(&self.params.identity)
     }
 
     /// Store and return the current leadership if it differs from the published one.
-    async fn publish_leadership_change(&self) -> Option<bool> {
-        let is_leader = self.is_leader_now().await;
+    fn publish_leadership_change(&self) -> Option<bool> {
+        let is_leader = self.is_leader_now();
         if self.is_leader.load(Ordering::Acquire) != is_leader {
             debug!(identity = %self.params.identity, %is_leader, "lease lock state has been changed");
             self.is_leader.store(is_leader, Ordering::Release);
@@ -837,19 +864,30 @@ impl LeaseManager {
         }
     }
 
+    /// Error handling of `changed()`: if the Lease's absence has been confirmed, our leadership is already revoked,
+    /// so report the loss first (the error surfaces on the next call); otherwise return the error.
+    fn loss_or_error(&self, err: LeaseStateError) -> Result<bool> {
+        if let LeaseStateError::NonexistentLease(_) = err
+            && let Some(is_leader) = self.publish_leadership_change()
+        {
+            return Ok(is_leader);
+        }
+        Err(LeaseManagerError::from(err))
+    }
+
     /// Our leadership deadline, while we're the published leader.
-    async fn deadline_if_leader(&self) -> Option<Instant> {
+    fn deadline_if_leader(&self) -> Option<Instant> {
         if !self.is_leader.load(Ordering::Acquire) {
             return None;
         }
         // `true` is published only with a deadline set; a missing one means leadership can't be confirmed.
-        Some(self.state.read().await.leader_deadline.unwrap_or_else(Instant::now))
+        Some(self.leadership.deadline().unwrap_or_else(Instant::now))
     }
 
     /// Run `fut`, but while we're the leader, not past the leadership deadline.
     /// `None` means the deadline fired first and `fut` was abandoned.
     async fn bounded<F: Future>(&self, fut: F) -> Option<F::Output> {
-        match self.deadline_if_leader().await {
+        match self.deadline_if_leader() {
             None => Some(fut.await),
             Some(deadline) => select! {
                 biased;
@@ -2127,7 +2165,20 @@ mod tests {
         tokio::sync::watch::Receiver<bool>,
         JoinHandle<Result<LeaseManager>>,
     ) {
-        let mut managers = setup_custom_managers_vec(lease_name, 1, true, 2, 1).await;
+        start_watching_leader_with(lease_name, 2, 1).await
+    }
+
+    /// Start a single watching manager with custom lease parameters and wait until it becomes the leader.
+    async fn start_watching_leader_with(
+        lease_name: &str,
+        duration: DurationSeconds,
+        grace: DurationSeconds,
+    ) -> (
+        Faults,
+        tokio::sync::watch::Receiver<bool>,
+        JoinHandle<Result<LeaseManager>>,
+    ) {
+        let mut managers = setup_custom_managers_vec(lease_name, 1, true, duration, grace).await;
         let manager = managers.pop().unwrap();
         let faults = manager.state.read().await.faults.clone();
         let (mut rx, handle) = manager.watch().await;
@@ -2140,11 +2191,20 @@ mod tests {
 
     /// Assert that the leader publishes `false` within one lease duration (+300 ms) of the fault injection.
     async fn assert_steps_down_in_time(
-        mut rx: tokio::sync::watch::Receiver<bool>,
+        rx: tokio::sync::watch::Receiver<bool>,
         handle: JoinHandle<Result<LeaseManager>>,
         injected_at: tokio::time::Instant,
     ) {
-        let bound = Duration::from_millis(2300);
+        assert_steps_down_within(rx, handle, injected_at, Duration::from_millis(2300)).await;
+    }
+
+    /// Assert that the leader publishes `false` within `bound` of the fault injection.
+    async fn assert_steps_down_within(
+        mut rx: tokio::sync::watch::Receiver<bool>,
+        handle: JoinHandle<Result<LeaseManager>>,
+        injected_at: tokio::time::Instant,
+        bound: Duration,
+    ) {
         let stepped_down = wait_for_leadership(&mut rx, false, bound.saturating_sub(injected_at.elapsed())).await;
         let elapsed = injected_at.elapsed();
 
@@ -2207,21 +2267,124 @@ mod tests {
         assert_steps_down_in_time(rx, handle, tokio::time::Instant::now()).await;
     }
 
-    /// Review focus #2: the Lease is deleted while we lead, the leader must step down by its deadline
-    /// (not after the watcher error backoff).
+    /// Review focus #2 / review round 2, #4: the Lease is deleted while we lead. The leader must step down
+    /// as soon as its renewal confirms the absence (404), not at its deadline or after the watcher error backoff.
+    /// Duration 6 s / grace 4 s: the renewal (and so the 404) comes ~2 s after the injection, the deadline ~6 s.
     #[tokio::test]
     #[ignore = "needs docker"]
     async fn leader_steps_down_when_lease_deleted() {
         const LEASE_NAME: &str = "leader-steps-down-lease-deleted-test";
         let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
 
-        let (_faults, rx, handle) = start_watching_leader(LEASE_NAME).await;
+        let (_faults, rx, handle) = start_watching_leader_with(LEASE_NAME, 6, 4).await;
         let injected_at = tokio::time::Instant::now();
         Api::<Lease>::namespaced(init().await, TEST_NAMESPACE)
             .delete(LEASE_NAME, &DeleteParams::default())
             .await
             .unwrap();
-        assert_steps_down_in_time(rx, handle, injected_at).await;
+        assert_steps_down_within(rx, handle, injected_at, Duration::from_secs(3)).await;
+    }
+
+    /// Review round 2, #4: when the refresh after a renewal conflict confirms that the Lease is gone,
+    /// `changed()` must report the loss of leadership right away instead of returning the error.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn changed_reports_loss_when_conflict_refresh_finds_lease_deleted() {
+        const LEASE_NAME: &str = "changed-reports-loss-refresh-finds-lease-deleted-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let mut managers = setup_simple_managers_vec(LEASE_NAME, 1, true).await;
+        let manager = managers.pop().unwrap();
+        assert!(manager.changed().await.unwrap());
+
+        let faults = manager.state.read().await.faults.clone();
+        faults.on_patch(Fault::Conflict);
+        faults.on_get(Fault::Status {
+            code: 404,
+            reason: "NotFound",
+        });
+
+        let result = tokio::time::timeout(Duration::from_secs(10), manager.changed())
+            .await
+            .expect("changed() must return");
+        assert!(
+            matches!(result, Ok(false)),
+            "the loss must be reported first, got: {result:?}"
+        );
+    }
+
+    /// Review round 2, #5b: after a conflict, a stalled retry I/O (here the refresh GET) must not keep
+    /// `release()` past its give-up time (one lease duration, 2 s).
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn release_gives_up_when_retry_io_stalls_after_conflict() {
+        const LEASE_NAME: &str = "release-gives-up-when-retry-io-stalls-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let mut managers = setup_simple_managers_vec(LEASE_NAME, 1, true).await;
+        let manager = managers.pop().unwrap();
+        assert!(manager.changed().await.unwrap());
+
+        let faults = manager.state.read().await.faults.clone();
+        faults.on_get(Fault::Pass); // initial sync(Force) of the release
+        faults.on_patch(Fault::Conflict);
+        faults.on_get(Fault::Delay(Duration::from_secs(10))); // the refresh after the conflict hangs
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(5), manager.release()).await;
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "release() must give up quietly, got {result:?} after {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_millis(2500), "gave up after {elapsed:?}");
+
+        manager.state.read().await.delete().await.unwrap();
+    }
+
+    /// Review round 2, #5a: `release()` of a Lease deleted before the release starts counts as released.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn release_of_deleted_lease_is_ok() {
+        const LEASE_NAME: &str = "release-of-deleted-lease-is-ok-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let mut managers = setup_simple_managers_vec(LEASE_NAME, 1, true).await;
+        let manager = managers.pop().unwrap();
+        assert!(manager.changed().await.unwrap());
+
+        Api::<Lease>::namespaced(init().await, TEST_NAMESPACE)
+            .delete(LEASE_NAME, &DeleteParams::default())
+            .await
+            .unwrap();
+
+        let result = manager.release().await;
+        assert!(result.is_ok(), "an absent Lease counts as released, got: {result:?}");
+        assert!(!manager.is_leader_now());
+    }
+
+    /// Review round 2, #5a: `release()` whose PATCH finds the Lease deleted counts as released.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn release_is_ok_when_patch_finds_lease_deleted() {
+        const LEASE_NAME: &str = "release-is-ok-when-patch-finds-lease-deleted-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let mut managers = setup_simple_managers_vec(LEASE_NAME, 1, true).await;
+        let manager = managers.pop().unwrap();
+        assert!(manager.changed().await.unwrap());
+
+        let faults = manager.state.read().await.faults.clone();
+        faults.on_patch(Fault::Status {
+            code: 404,
+            reason: "NotFound",
+        });
+
+        let result = manager.release().await;
+        assert!(result.is_ok(), "an absent Lease counts as released, got: {result:?}");
+        assert!(!manager.is_leader_now());
+
+        manager.state.read().await.delete().await.unwrap();
     }
 
     /// F-12a: conflicts caused by somebody else's unrelated writes (RV bumps) must not cost the leadership.
@@ -2290,9 +2453,86 @@ mod tests {
             matches!(result, Ok(Ok(true))),
             "restarted holder must regain leadership promptly, got: {result:?}"
         );
-        assert!(manager.state.read().await.is_leader_valid(&params.identity));
+        assert!(manager.leadership.is_valid(&params.identity));
 
         manager.state.read().await.delete().await.unwrap();
+    }
+
+    /// Review round 2, #2: a `release()` stalled on API I/O (holding the state lock) must not prevent
+    /// a concurrent `changed()` from reporting the loss of leadership at the deadline.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn changed_reports_expiry_while_release_is_stalled() {
+        const LEASE_NAME: &str = "changed-reports-expiry-while-release-stalled-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let mut managers = setup_simple_managers_vec(LEASE_NAME, 1, true).await;
+        let manager = std::sync::Arc::new(managers.pop().unwrap());
+        assert!(manager.changed().await.unwrap());
+        let became_leader_at = tokio::time::Instant::now();
+
+        // The first GET of the release (its initial sync) hangs while it holds the state lock.
+        let faults = manager.state.read().await.faults.clone();
+        faults.on_get(Fault::Delay(Duration::from_secs(10)));
+        let release = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.release().await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Lease duration is 2 s: `false` must come at the deadline, not after the stalled release.
+        let result = tokio::time::timeout(Duration::from_millis(2500), manager.changed()).await;
+        let elapsed = became_leader_at.elapsed();
+        release.abort();
+        assert!(
+            matches!(result, Ok(Ok(false))),
+            "changed() must report the loss at the deadline, got {result:?} after {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_millis(2300), "loss reported after {elapsed:?}");
+    }
+
+    /// Review round 2, #3: after a successful release, `watch()` must not start with a stale `true`.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn watch_after_manual_release_starts_with_false() {
+        const LEASE_NAME: &str = "watch-after-manual-release-starts-with-false-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let mut managers = setup_simple_managers_vec(LEASE_NAME, 1, true).await;
+        let manager = managers.pop().unwrap();
+        assert!(manager.changed().await.unwrap());
+        manager.release().await.unwrap();
+
+        let (rx, handle) = manager.watch().await;
+        let initial = *rx.borrow();
+        drop(rx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        assert!(!initial, "watch() must not start with `true` after a release");
+    }
+
+    /// Review round 2, #3: a manager returned by a finished watcher (which released the lock)
+    /// must not start a new `watch()` with a stale `true`.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn watch_restarted_after_shutdown_starts_with_false() {
+        const LEASE_NAME: &str = "watch-restarted-after-shutdown-starts-with-false-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let mut managers = setup_simple_managers_vec(LEASE_NAME, 1, true).await;
+        let manager = managers.pop().unwrap();
+        let (mut rx, handle) = manager.watch().await;
+        assert!(wait_for_leadership(&mut rx, true, Duration::from_secs(10)).await);
+        drop(rx);
+        let manager = handle.await.unwrap().unwrap();
+
+        let (rx, handle) = manager.watch().await;
+        let initial = *rx.borrow();
+        drop(rx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        assert!(
+            !initial,
+            "a restarted watch() must not start with `true` after the shutdown release"
+        );
     }
 
     #[tokio::test]

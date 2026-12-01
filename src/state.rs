@@ -9,7 +9,8 @@ use kube::{
 };
 use std::{
     fmt::Debug,
-    time::{Duration, SystemTime},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::time::Instant;
 use tracing::{debug, trace};
@@ -29,15 +30,12 @@ pub(crate) struct LeaseState {
     observed: Option<(Option<String>, Option<MicroTime>)>,
     /// Monotonic time of the first observation of the current `observed` pair.
     observed_at: Instant,
-    /// Tolerated clock skew between us and the other lease writers, see [`contender_expiry`].
-    skew_margin: Duration,
     /// Transitions count.
     transitions: i32,
     /// Last observed resourceVersion, used for optimistic concurrency control.
     resource_version: Option<String>,
-    /// Monotonic end of our leadership: `t0 + duration`, where `t0` is the moment right before
-    /// our last successful acquire/renew PATCH was sent. `None` if we haven't confirmed the lock ourselves.
-    pub(crate) leader_deadline: Option<Instant>,
+    /// Our confirmed leadership (identity and monotonic deadline), shared with the manager.
+    pub(crate) leadership: Leadership,
     /// Test-only fault injection and call counters.
     #[cfg(test)]
     pub(crate) faults: crate::tests::faults::Faults,
@@ -82,8 +80,60 @@ pub(crate) struct LeaseSnapshot {
     pub(crate) expired: bool,
     /// Time of the potential state expiration (monotonic).
     pub(crate) expiry: Instant,
-    /// Monotonic end of our leadership, see [`LeaseState::leader_deadline`].
+    /// Monotonic end of our leadership, see [`Leadership`].
     pub(crate) leader_deadline: Option<Instant>,
+}
+
+/// Our confirmed leadership: the identity that holds the lease and the monotonic end of its leadership,
+/// `t0 + duration`, where `t0` is the moment right before our last successful acquire/renew PATCH was sent.
+///
+/// It's shared between the [`LeaseState`] (which updates it) and the manager (which reads it),
+/// so leadership can be checked and its deadline awaited without waiting for the state lock,
+/// which is held across Kubernetes API calls.
+///
+/// A blocking `std::sync::Mutex` is intentional (as recommended by Tokio for short critical sections):
+/// the guard is never held across an `.await`, every method only reads or replaces the guarded value,
+/// so a worker thread can be blocked for nanoseconds at most. Lock order is always
+/// "state lock → this mutex" (never the reverse), so it can't deadlock.
+/// An async mutex would make the leadership checks wait again, which is what this type avoids.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Leadership(Arc<Mutex<Option<(String, Instant)>>>);
+
+impl Leadership {
+    fn inner(&self) -> std::sync::MutexGuard<'_, Option<(String, Instant)>> {
+        // The guarded value is always consistent, so a poisoned lock is safe to use.
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Record that `identity` has confirmed the lease by its own write, valid until `deadline`.
+    fn confirm(&self, identity: &str, deadline: Instant) {
+        *self.inner() = Some((identity.to_string(), deadline));
+    }
+
+    /// Forget the confirmed leadership.
+    pub(crate) fn revoke(&self) {
+        *self.inner() = None;
+    }
+
+    /// Forget the confirmed leadership unless the lease is (still) held by the same identity.
+    fn revoke_unless_held_by(&self, holder: Option<&str>) {
+        let mut inner = self.inner();
+        if inner.as_ref().map(|(identity, _)| Some(identity.as_str())) != Some(holder) {
+            *inner = None;
+        }
+    }
+
+    /// Deadline of the confirmed leadership, if any.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.inner().as_ref().map(|(_, deadline)| *deadline)
+    }
+
+    /// Whether `identity` holds a confirmed leadership whose deadline hasn't passed.
+    pub(crate) fn is_valid(&self, identity: &str) -> bool {
+        self.inner()
+            .as_ref()
+            .is_some_and(|(holder, deadline)| holder == identity && Instant::now() < *deadline)
+    }
 }
 
 /// A deterministic prefix for unknown lease holder identity for inconsistent lease specifications.
@@ -117,22 +167,15 @@ impl LeaseState {
             expiry: Instant::now(),
             observed: None,
             observed_at: Instant::now(),
-            skew_margin: Duration::ZERO,
             transitions: 0,
             resource_version: None,
-            leader_deadline: None,
+            leadership: Leadership::default(),
             #[cfg(test)]
             faults: Default::default(),
         };
 
         state.create(create_mode).await?;
         Ok(state)
-    }
-
-    /// Set the tolerated clock skew between us and the other lease writers (default: zero).
-    pub(crate) fn with_skew_margin(mut self, margin: Duration) -> Self {
-        self.skew_margin = margin;
-        self
     }
 
     /// Check if the current state is still valid.
@@ -155,14 +198,8 @@ impl LeaseState {
             holder: self.holder.clone(),
             expired: self.is_expired(),
             expiry: self.expiry,
-            leader_deadline: self.leader_deadline,
+            leader_deadline: self.leadership.deadline(),
         }
-    }
-
-    /// Check if `identity` holds the lease *and* its leadership is confirmed by our own write
-    /// within the last lease duration (monotonic clock).
-    pub(crate) fn is_leader_valid(&self, identity: &str) -> bool {
-        self.is_holder(identity) && self.leader_deadline.is_some_and(|deadline| Instant::now() < deadline)
     }
 
     /// Check if the current holder is set to something.
@@ -180,14 +217,7 @@ impl LeaseState {
 
             // If the Lease doesn't exist - clear the state before exiting
             if let Err(LeaseStateError::NonexistentLease(_)) = &result {
-                debug!(lease = %self.lease_name, "erasing state because lease doesn't exists");
-                self.holder = None;
-                self.transitions = 0;
-                self.expiry = Instant::now();
-                self.observed = None;
-                self.resource_version = None;
-
-                return Err(result.err().unwrap());
+                self.erase();
             }
 
             self.apply_lease(result?);
@@ -196,15 +226,46 @@ impl LeaseState {
         Ok(())
     }
 
+    /// Forget everything observed about the Lease, including our leadership: it doesn't exist (anymore).
+    fn erase(&mut self) {
+        debug!(lease = %self.lease_name, "erasing state because lease doesn't exist");
+        self.holder = None;
+        self.transitions = 0;
+        self.expiry = Instant::now();
+        self.observed = None;
+        self.resource_version = None;
+        self.leadership.revoke();
+    }
+
+    /// Send our own write: like [`patch()`](Self::patch), but a confirmed absence of the Lease erases the state,
+    /// and a conflict invalidates the rejected resourceVersion.
+    async fn write(
+        &mut self,
+        params: &LeaseParams,
+        patch: &Patch<serde_json::Value>,
+    ) -> Result<Lease, LeaseStateError> {
+        let result = self.patch(params, patch).await;
+        match &result {
+            Err(LeaseStateError::NonexistentLease(_)) => self.erase(),
+            // The server rejected our resourceVersion: never reuse it, force a re-read before the next write.
+            Err(LeaseStateError::LockConflict) => self.resource_version = None,
+            _ => {}
+        }
+        result
+    }
+
     /// Update the local state from an observed (normalized) Lease: a GET or PATCH response.
     fn apply_lease(&mut self, lease: Lease) {
-        // Always capture the latest resourceVersion for OCC patches.
-        self.resource_version = lease.metadata.resource_version;
+        // Always capture the latest resourceVersion for OCC patches (an empty one is as good as none).
+        self.resource_version = lease.metadata.resource_version.filter(|rv| !rv.is_empty());
 
         let spec = lease.spec.unwrap_or_else(|| {
             debug!(lease = %self.lease_name, "lease `spec` field is empty");
             Default::default()
         });
+
+        // Somebody else (or nobody) holds the lease now: our leadership, if any, is over.
+        self.leadership.revoke_unless_held_by(spec.holder_identity.as_deref());
 
         let now_mono = Instant::now();
         let observation = (spec.holder_identity.clone(), spec.renew_time.clone());
@@ -219,14 +280,7 @@ impl LeaseState {
             .filter(|d| *d > 0)
             .map(Duration::from_secs);
         self.expiry = match (&spec.renew_time, duration) {
-            (Some(renew), Some(duration)) => contender_expiry(
-                now_mono,
-                SystemTime::now(),
-                self.observed_at,
-                renew.0.into(),
-                duration,
-                self.skew_margin,
-            ),
+            (Some(_), Some(duration)) => contender_expiry(self.observed_at, duration),
             _ => now_mono,
         };
 
@@ -237,12 +291,15 @@ impl LeaseState {
 
     /// Last observed resourceVersion, required by every write (fail closed: never write unconditionally).
     fn observed_rv(&self) -> Result<&str, LeaseStateError> {
-        self.resource_version.as_deref().ok_or_else(|| {
-            LeaseStateError::InconsistentState(format!(
-                "resourceVersion of lease `{}` is unknown; refusing unconditional write",
-                self.lease_name
-            ))
-        })
+        self.resource_version
+            .as_deref()
+            .filter(|rv| !rv.is_empty())
+            .ok_or_else(|| {
+                LeaseStateError::InconsistentState(format!(
+                    "resourceVersion of lease `{}` is unknown; refusing unconditional write",
+                    self.lease_name
+                ))
+            })
     }
 
     pub(crate) async fn lock(&mut self, params: &LeaseParams, opts: LeaseLockOpts) -> Result<(), LeaseStateError> {
@@ -284,8 +341,9 @@ impl LeaseState {
         // Leadership is counted from the moment *before* the request was sent: the API server may
         // apply it at any point before the response arrives.
         let t0 = Instant::now();
-        let lease = self.patch(params, &patch).await?;
-        self.leader_deadline = Some(t0 + Duration::from_secs(params.duration));
+        let lease = self.write(params, &patch).await?;
+        self.leadership
+            .confirm(&params.identity, t0 + Duration::from_secs(params.duration));
         self.apply_lease(lease);
         Ok(())
     }
@@ -298,8 +356,8 @@ impl LeaseState {
         if self.is_holder(&params.identity) || self.is_expired() || opts == LeaseLockOpts::Force {
             debug!(?params, ?opts, "release lock");
             let patch = release_patch(self.observed_rv()?);
-            let lease = self.patch(params, &patch).await?;
-            self.leader_deadline = None;
+            let lease = self.write(params, &patch).await?;
+            self.leadership.revoke();
             self.apply_lease(lease);
         }
 
@@ -313,17 +371,21 @@ impl LeaseState {
     {
         debug!(?patch, "patch lease");
 
-        #[cfg(test)]
-        if let Some(err) = self.faults.intercept_patch().await {
-            return Err(err);
-        }
-
         let params = PatchParams {
             field_manager: Some(params.field_manager()),
             ..Default::default()
         };
 
-        match self.api.patch(&self.lease_name, &params, patch).await {
+        #[cfg(test)]
+        let injected = self.faults.intercept_patch().await;
+        #[cfg(not(test))]
+        let injected: Option<kube::Error> = None;
+        let result = match injected {
+            Some(err) => Err(err),
+            None => self.api.patch(&self.lease_name, &params, patch).await,
+        };
+
+        match result {
             Ok(lease) => Ok(normalize(lease)),
             Err(kube::Error::Api(err)) if err.reason == "Conflict" && err.code == 409 => {
                 debug!(error = ?err, "conflict detected while patching");
@@ -331,17 +393,22 @@ impl LeaseState {
                 self.faults.record_conflict();
                 Err(LeaseStateError::LockConflict)
             }
+            Err(kube::Error::Api(err)) if err.code == 404 => {
+                Err(LeaseStateError::NonexistentLease(self.lease_name.clone()))
+            }
             Err(err) => Err(LeaseStateError::KubeError(err)),
         }
     }
 
     pub(crate) async fn get(&self) -> Result<Lease, LeaseStateError> {
         #[cfg(test)]
-        if let Some(err) = self.faults.intercept_get().await {
-            return Err(err);
-        }
-
-        let result = self.api.get(&self.lease_name).await;
+        let injected = self.faults.intercept_get().await;
+        #[cfg(not(test))]
+        let injected: Option<kube::Error> = None;
+        let result = match injected {
+            Some(err) => Err(err),
+            None => self.api.get(&self.lease_name).await,
+        };
 
         // Map error if it doesn't exist
         match result {
@@ -404,33 +471,20 @@ impl LeaseState {
     }
 }
 
-/// Expiry of a lease as seen by us, robust to clock skew and clock steps: the earliest of
-/// - the *observation bound* `observed_at + duration`: monotonic, measured from the moment we first saw
-///   the current `(holderIdentity, renewTime)` pair (like client-go's `observedTime`), so a wall-clock step
-///   or a holder clock running ahead can't make a lease look valid for longer than that;
-/// - the *wall-clock bound* `renewTime + duration + skew_margin`, translated to the monotonic clock, so a lease
-///   renewed long ago is recognized as expired right away, while a holder clock running behind ours
-///   by up to `skew_margin` can't make us consider a live lease expired.
-pub(crate) fn contender_expiry(
-    now_mono: Instant,
-    now_wall: SystemTime,
-    observed_at: Instant,
-    renew_wall: SystemTime,
-    duration: Duration,
-    skew_margin: Duration,
-) -> Instant {
-    let observation_bound = observed_at.checked_add(duration);
-    let wall_bound = renew_wall
+/// Expiry of a lease as seen by us: `observed_at + duration`, where `observed_at` is the monotonic time
+/// we first saw the current `(holderIdentity, renewTime)` pair (like client-go's `observedTime`).
+///
+/// The remote `renewTime` is compared for changes only, never with our wall clock, so clock skew between nodes
+/// and wall-clock steps (in either direction) can't make a live lease look expired. The price is that a lease
+/// is never considered expired before we've watched it unchanged for a full `duration`, even if it was
+/// abandoned long before we started.
+pub(crate) fn contender_expiry(observed_at: Instant, duration: Duration) -> Instant {
+    // `duration` comes from an `i32` number of seconds, so the sum can't overflow on supported platforms;
+    // keep the arithmetic checked anyway, falling back to "one duration from now", then to `observed_at`.
+    observed_at
         .checked_add(duration)
-        .and_then(|expiry| expiry.checked_add(skew_margin))
-        .map(|expiry| expiry.duration_since(now_wall).unwrap_or(Duration::ZERO))
-        .and_then(|remaining| now_mono.checked_add(remaining));
-
-    match (observation_bound, wall_bound) {
-        (Some(observation), Some(wall)) => observation.min(wall),
-        (Some(bound), None) | (None, Some(bound)) => bound,
-        (None, None) => now_mono,
-    }
+        .or_else(|| Instant::now().checked_add(duration))
+        .unwrap_or(observed_at)
 }
 
 /// Repair an inconsistent Lease (no holder, but renew/acquire time set): enforce a deterministic
@@ -504,7 +558,7 @@ fn release_patch(rv: &str) -> Patch<serde_json::Value> {
 mod tests {
 
     use super::*;
-    use crate::tests::{LeaseDropper, TEST_NAMESPACE, init, setup_inconsistent_lease, sleep_secs};
+    use crate::tests::{LeaseDropper, TEST_NAMESPACE, faults::Fault, init, setup_inconsistent_lease, sleep_secs};
     use k8s_openapi::api::coordination::v1::LeaseSpec;
     use kube::api::DeleteParams;
 
@@ -1052,6 +1106,50 @@ mod tests {
         states[0].delete().await.unwrap();
     }
 
+    /// Review round 2, #6: a resourceVersion rejected with 409 must not be reused: the next lock re-reads first.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn rejected_resource_version_is_not_reused() {
+        const LEASE_NAME: &str = "rejected-resource-version-is-not-reused-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let (params, mut states) = setup_simple_leaders_vec(LEASE_NAME, 1, true).await;
+        states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
+
+        states[0].faults.on_patch(Fault::Conflict);
+        let result = states[0].lock(&params[0], LeaseLockOpts::Soft).await;
+        assert!(matches!(result, Err(LeaseStateError::LockConflict)), "got: {result:?}");
+
+        // No refresh in between (e.g. it failed): the next attempt must not reuse the rejected version.
+        let gets = states[0].faults.get_calls();
+        states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
+        assert_eq!(states[0].faults.get_calls() - gets, 1, "must re-read before writing");
+        assert!(states[0].is_holder(&params[0].identity));
+
+        states[0].delete().await.unwrap();
+    }
+
+    /// Review round 2, #6: an empty resourceVersion (malformed response) is never used as a precondition.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn empty_resource_version_is_rejected() {
+        const LEASE_NAME: &str = "empty-resource-version-is-rejected-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let (_params, mut states) = setup_simple_leaders_vec(LEASE_NAME, 1, true).await;
+        let mut lease = states[0].get().await.unwrap();
+        lease.metadata.resource_version = Some(String::new());
+        states[0].apply_lease(lease);
+
+        let result = states[0].observed_rv();
+        assert!(
+            matches!(result, Err(LeaseStateError::InconsistentState(_))),
+            "got: {result:?}"
+        );
+
+        states[0].delete().await.unwrap();
+    }
+
     /// F-16: a holder renewing before expiry costs exactly one PATCH and no GET.
     #[tokio::test]
     #[ignore = "needs docker"]
@@ -1104,6 +1202,37 @@ mod tests {
         states[0].delete().await.unwrap();
     }
 
+    /// Review round 2, #1: a contender whose wall clock jumped forward (modelled by a holder's `renewTime`
+    /// far in the past) must not take over a lease that it hasn't observed unchanged for a full duration.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn contender_does_not_take_over_after_wall_clock_jump() {
+        const LEASE_NAME: &str = "contender-does-not-take-over-after-wall-clock-jump-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let (params, mut states) = setup_simple_leaders_vec(LEASE_NAME, 2, true).await;
+        states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
+
+        // As seen by B, A renewed a minute ago: B's wall clock is a minute ahead.
+        let api = Api::<Lease>::namespaced(init().await, TEST_NAMESPACE);
+        let jumped = Timestamp::now() - k8s_openapi::jiff::SignedDuration::from_secs(60);
+        let patch = serde_json::json!({ "spec": { "renewTime": MicroTime(jumped) } });
+        api.patch(LEASE_NAME, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+            .unwrap();
+
+        let patches = states[1].faults.patch_calls();
+        states[1].lock(&params[1], LeaseLockOpts::Soft).await.unwrap();
+        assert_eq!(states[1].faults.patch_calls() - patches, 0, "B must not write");
+        assert!(states[1].is_holder(&params[0].identity), "A must stay the holder");
+        assert!(
+            !states[1].is_expired(),
+            "A's lease must not look expired before B observed it for a duration"
+        );
+
+        states[0].delete().await.unwrap();
+    }
+
     /// F-15: taking over an expired foreign lease is a single conditional write (no intermediate release).
     #[tokio::test]
     #[ignore = "needs docker"]
@@ -1116,6 +1245,8 @@ mod tests {
         let a_transitions = states[0].transitions;
         let a_acquire_time = states[0].get().await.unwrap().spec.unwrap().acquire_time;
 
+        // B must watch the lease unchanged for a full duration before it may consider it expired.
+        states[1].sync(LeaseLockOpts::Force).await.unwrap();
         sleep_secs(params[0].duration + 1).await;
 
         let patches = states[1].faults.patch_calls();
@@ -1187,47 +1318,18 @@ mod tests {
         states[0].delete().await.unwrap();
     }
 
-    const HOUR: Duration = Duration::from_secs(3600);
-    const DURATION: Duration = Duration::from_secs(10);
-    const MARGIN: Duration = Duration::from_secs(2);
-
     #[test]
-    fn expiry_uses_wall_clock_for_long_dead_lease() {
-        let (now_mono, now_wall) = (Instant::now(), SystemTime::now());
-        let expiry = contender_expiry(now_mono, now_wall, now_mono, now_wall - HOUR, DURATION, MARGIN);
-        assert_eq!(expiry, now_mono, "a lease renewed an hour ago is expired at once");
+    fn expiry_is_one_duration_after_observation() {
+        let observed_at = Instant::now() - Duration::from_secs(3);
+        let expiry = contender_expiry(observed_at, Duration::from_secs(10));
+        assert_eq!(expiry, observed_at + Duration::from_secs(10));
     }
 
     #[test]
-    fn expiry_is_bounded_by_observation_when_wall_clock_steps_back() {
-        let (now_mono, now_wall) = (Instant::now(), SystemTime::now());
-        let observed_at = now_mono - Duration::from_secs(3);
-        let expiry = contender_expiry(now_mono, now_wall, observed_at, now_wall + HOUR, DURATION, MARGIN);
-        assert_eq!(expiry, observed_at + DURATION);
-    }
-
-    #[test]
-    fn expiry_waits_skew_margin_past_wall_expiry() {
-        let (now_mono, now_wall) = (Instant::now(), SystemTime::now());
-        let observed_at = now_mono - Duration::from_secs(1);
-        let expiry = contender_expiry(now_mono, now_wall, observed_at, now_wall - DURATION, DURATION, MARGIN);
-        assert_eq!(expiry, now_mono + MARGIN);
-    }
-
-    #[test]
-    fn expiry_takes_earliest_bound() {
-        let (now_mono, now_wall) = (Instant::now(), SystemTime::now());
-        let observed_at = now_mono - HOUR;
-        let expiry = contender_expiry(now_mono, now_wall, observed_at, now_wall + HOUR, DURATION, MARGIN);
-        assert_eq!(expiry, observed_at + DURATION, "observation bound is in the past");
-        assert!(expiry < now_mono);
-    }
-
-    #[test]
-    fn expiry_saturates_on_overflow() {
-        let (now_mono, now_wall) = (Instant::now(), SystemTime::now());
-        let expiry = contender_expiry(now_mono, now_wall, now_mono, now_wall, Duration::MAX, MARGIN);
-        assert!(expiry >= now_mono, "overflowing bounds must not panic");
+    fn expiry_does_not_panic_on_overflow() {
+        let observed_at = Instant::now();
+        let expiry = contender_expiry(observed_at, Duration::MAX);
+        assert!(expiry >= observed_at, "overflowing bounds must not panic");
     }
 
     #[test]
