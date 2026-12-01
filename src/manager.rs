@@ -314,16 +314,10 @@ impl LeaseParams {
     /// Parameters should satisfy all conditions below, otherwise method panics:
     /// * duration > 0;
     /// * grace > 0;
-    /// * grace < duration.
+    /// * grace < duration;
+    /// * duration <= `i32::MAX` (Kubernetes stores it as a 32-bit signed number of seconds).
     pub fn new(identity: impl Into<String>, duration: DurationSeconds, grace: DurationSeconds) -> Self {
-        let duration: DurationSeconds = duration;
-        let grace: DurationSeconds = grace;
-
-        if duration == 0 || grace == 0 {
-            panic!("duration and grace period should be greater than zero");
-        } else if grace >= duration {
-            panic!("grace period should be less than lease lock duration");
-        }
+        Self::validate(duration, grace);
 
         let identity = identity.into();
         let field_manager = DEFAULT_FIELD_MANAGER_NAME.to_string();
@@ -345,6 +339,17 @@ impl LeaseParams {
         Self {
             field_manager: field_manager.into(),
             ..self
+        }
+    }
+
+    /// Panic unless `0 < grace < duration <= i32::MAX`.
+    fn validate(duration: DurationSeconds, grace: DurationSeconds) {
+        if duration == 0 || grace == 0 {
+            panic!("duration and grace period should be greater than zero");
+        } else if grace >= duration {
+            panic!("grace period should be less than lease lock duration");
+        } else if duration > i32::MAX as DurationSeconds {
+            panic!("duration should not exceed {} seconds (Kubernetes limit)", i32::MAX);
         }
     }
 
@@ -450,7 +455,12 @@ impl LeaseManagerBuilder {
     /// # Errors
     /// Returns [`LeaseManagerError`] in case of issues during interaction with the Kubernetes cluster
     /// using the provided `client`.
+    ///
+    /// # Panics
+    /// If the final lease parameters are invalid, see [`LeaseParams::new()`] for the conditions.
     pub async fn build(self) -> Result<LeaseManager> {
+        // Validate the final parameters: `with_duration()` and `with_grace()` may be called in any order.
+        LeaseParams::validate(self.params.duration, self.params.grace);
         LeaseManager::new(
             self.client,
             &self.lease_name,
@@ -511,7 +521,8 @@ impl LeaseManagerBuilder {
     /// Default is [30 seconds](DEFAULT_LEASE_DURATION_SECONDS).
     ///
     /// # Panics
-    /// If `duration` is less than 0, or if duration is less or equal to the current grace value.
+    /// [`build()`](LeaseManagerBuilder::build) panics if the final parameters are invalid,
+    /// see [`LeaseParams::new()`] for the conditions.
     pub fn with_duration(self, duration: DurationSeconds) -> Self {
         Self {
             params: LeaseParams {
@@ -527,7 +538,8 @@ impl LeaseManagerBuilder {
     /// Default is [5 seconds](DEFAULT_LEASE_GRACE_SECONDS).
     ///
     /// # Panics
-    /// If `grace` is less than 0, or if grace is greater or equal to the current duration value.
+    /// [`build()`](LeaseManagerBuilder::build) panics if the final parameters are invalid,
+    /// see [`LeaseParams::new()`] for the conditions.
     pub fn with_grace(self, grace: DurationSeconds) -> Self {
         Self {
             params: LeaseParams { grace, ..self.params },
@@ -723,6 +735,10 @@ impl LeaseManager {
     /// Release self-lock if it's set, or do nothing if the lease is locked by another identity.
     /// An expired lock of another identity is released (cleared) as well.
     ///
+    /// The leadership is given up *before* the release is sent: even if the call fails (e.g. its response is lost
+    /// while the release has been applied), this manager isn't the leader anymore until it acquires or renews
+    /// the lock again. A pending [`changed()`](LeaseManager::changed) reports the loss (`false`) right away.
+    ///
     /// The release is conditional (OCC): if the lease is changed concurrently, it re-checks the holder and retries
     /// while we're still the holder; under persistent conflicts it gives up after the lease `duration`
     /// and returns `Ok(())`, letting the lock expire by itself. A lease that doesn't exist anymore counts as released.
@@ -743,7 +759,10 @@ impl LeaseManager {
         );
         // Persistent conflicts must not block forever (e.g. shutdown in `watch()`):
         // after one lease duration give up and let the lease expire by itself.
-        let give_up_at = Instant::now() + Duration::from_secs(self.params.duration);
+        // Validated parameters can't overflow; if they somehow do, give up after the first conflict.
+        let give_up_at = Instant::now()
+            .checked_add(Duration::from_secs(self.params.duration))
+            .unwrap_or_else(Instant::now);
 
         // After the first conflict, every further step (refresh, retry) is bounded by `give_up_at` as a whole,
         // including API calls that stall.
@@ -823,7 +842,14 @@ impl LeaseManager {
                 }
 
                 debug!(identity = %self.params.identity, "renew own lease lock");
-                self.state.write().await.lock(&self.params, LeaseLockOpts::Soft).await
+                let mut state = self.state.write().await;
+                // The leadership may have changed while we were sleeping (e.g. a concurrent `release()`):
+                // renew only the leadership we planned to renew, so a release is never undone silently.
+                if self.leadership.deadline() != snapshot.leader_deadline {
+                    debug!(identity = %self.params.identity, "leadership has changed, skip the renewal");
+                    return Ok(());
+                }
+                state.lock(&self.params, LeaseLockOpts::Soft).await
             }
             None => {
                 debug!(identity = %self.params.identity, "try to lock orphaned lease");
@@ -884,16 +910,22 @@ impl LeaseManager {
         Some(self.leadership.deadline().unwrap_or_else(Instant::now))
     }
 
-    /// Run `fut`, but while we're the leader, not past the leadership deadline.
-    /// `None` means the deadline fired first and `fut` was abandoned.
+    /// Run `fut`, but while we're the leader, not past the leadership deadline and not past its revocation
+    /// (e.g. by a concurrent `release()`). `None` means `fut` was abandoned: the caller must re-check the leadership.
     async fn bounded<F: Future>(&self, fut: F) -> Option<F::Output> {
-        match self.deadline_if_leader() {
-            None => Some(fut.await),
-            Some(deadline) => select! {
-                biased;
-                _ = tokio::time::sleep_until(deadline) => None,
-                output = fut => Some(output),
-            },
+        let Some(deadline) = self.deadline_if_leader() else {
+            return Some(fut.await);
+        };
+        // Subscribe first, then check: a revocation in between is seen by the check, a later one by the receiver.
+        let mut revocations = self.leadership.revocations();
+        if !self.is_leader_now() {
+            return None;
+        }
+        select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => None,
+            _ = revocations.changed() => None,
+            output = fut => Some(output),
         }
     }
 
@@ -974,6 +1006,56 @@ mod tests {
 
     async fn setup_simple_managers_vec(lease_name: &str, count: usize, create_lease: bool) -> Vec<LeaseManager> {
         setup_custom_managers_vec(lease_name, count, create_lease, 2, 1).await
+    }
+
+    /// Review round 3, #5: Kubernetes stores the duration as a positive `i32` number of seconds.
+    #[test]
+    #[should_panic = "duration should not exceed"]
+    fn incorrect_lease_params_duration_exceeds_i32() {
+        let _params = LeaseParams::new(random_string(10), i32::MAX as DurationSeconds + 1, 1);
+    }
+
+    #[test]
+    fn lease_params_max_duration_is_accepted() {
+        let params = LeaseParams::new(random_string(10), i32::MAX as DurationSeconds, 1);
+        assert_eq!(params.duration, i32::MAX as DurationSeconds);
+    }
+
+    /// A client for builder tests: validation must panic before any API call, so it never connects.
+    async fn unreachable_client() -> Client {
+        crate::tests::init_crypto_provider().await;
+        let config = kube::Config::new("http://127.0.0.1:9".parse().unwrap());
+        Client::try_from(config).unwrap()
+    }
+
+    /// Review round 3, #5: the builder validates the final parameters in `build()`.
+    #[tokio::test]
+    #[should_panic = "grace period should be less than lease lock duration"]
+    async fn builder_rejects_grace_not_less_than_duration() {
+        let _ = LeaseManagerBuilder::new(unreachable_client().await, "lease")
+            .with_duration(5)
+            .with_grace(5)
+            .build()
+            .await;
+    }
+
+    /// Review round 3, #5: the duration the reviewer used (`u64::MAX`) is rejected before it can overflow.
+    #[tokio::test]
+    #[should_panic = "duration should not exceed"]
+    async fn builder_rejects_too_long_duration() {
+        let _ = LeaseManagerBuilder::new(unreachable_client().await, "lease")
+            .with_duration(DurationSeconds::MAX)
+            .build()
+            .await;
+    }
+
+    #[tokio::test]
+    #[should_panic = "duration and grace period should be greater than zero"]
+    async fn builder_rejects_zero_grace() {
+        let _ = LeaseManagerBuilder::new(unreachable_client().await, "lease")
+            .with_grace(0)
+            .build()
+            .await;
     }
 
     #[test]
@@ -2338,6 +2420,114 @@ mod tests {
             "release() must give up quietly, got {result:?} after {elapsed:?}"
         );
         assert!(elapsed < Duration::from_millis(2500), "gave up after {elapsed:?}");
+
+        manager.state.read().await.delete().await.unwrap();
+    }
+
+    /// Review round 3, #1: the server applies the release but its response is lost. `release()` fails,
+    /// yet the manager must not keep (or advertise) the leadership: another manager may acquire the freed Lease.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn release_with_lost_response_does_not_keep_leadership() {
+        const LEASE_NAME: &str = "release-with-lost-response-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let mut managers = setup_simple_managers_vec(LEASE_NAME, 2, true).await;
+        let manager_b = managers.pop().unwrap();
+        let manager_a = managers.pop().unwrap();
+        assert!(manager_a.changed().await.unwrap());
+
+        let faults = manager_a.state.read().await.faults.clone();
+        faults.on_get(Fault::Pass); // initial sync(Force) of the release
+        faults.on_patch(Fault::LoseResponse);
+        let result = manager_a.release().await;
+        assert!(
+            result.is_err(),
+            "the lost response must surface as an error, got: {result:?}"
+        );
+
+        // The release was applied: B acquires the free Lease.
+        assert!(manager_b.changed().await.unwrap());
+
+        assert!(!manager_a.is_leader_now(), "A must not consider itself the leader");
+        let (rx, handle) = manager_a.watch().await;
+        let initial = *rx.borrow();
+        drop(rx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        assert!(!initial, "A's watch() must not start with `true`");
+
+        manager_b.state.read().await.delete().await.unwrap();
+    }
+
+    /// Review round 3, #2: a successful `release()` during the renewal sleep of a pending `changed()`
+    /// must be reported by that `changed()` as `false`, before any new acquisition (no silent re-acquire).
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn release_during_renewal_sleep_is_reported_before_reacquire() {
+        const LEASE_NAME: &str = "release-during-renewal-sleep-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let mut managers = setup_simple_managers_vec(LEASE_NAME, 1, true).await;
+        let manager = std::sync::Arc::new(managers.pop().unwrap());
+        assert!(manager.changed().await.unwrap());
+
+        // The next changed() sleeps until the renewal (duration 2 s - grace 1 s).
+        let pending = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.changed().await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let faults = manager.state.read().await.faults.clone();
+        let patches = faults.patch_calls();
+        manager.release().await.unwrap();
+        let released_at = tokio::time::Instant::now();
+
+        let result = tokio::time::timeout(Duration::from_secs(3), pending).await;
+        let elapsed = released_at.elapsed();
+        assert!(
+            matches!(result, Ok(Ok(Ok(false)))),
+            "the pending changed() must report the release, got {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "reported {elapsed:?} after the release"
+        );
+        assert_eq!(
+            faults.patch_calls() - patches,
+            1,
+            "only the release may be written before the report"
+        );
+
+        manager.state.read().await.delete().await.unwrap();
+    }
+
+    /// Review round 3, #3: if the API stores a shorter duration than requested (e.g. a mutating admission webhook),
+    /// the leadership deadline must follow the stored one: contenders time out on it.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn leadership_deadline_follows_stored_duration() {
+        const LEASE_NAME: &str = "leadership-deadline-follows-stored-duration-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let mut managers = setup_custom_managers_vec(LEASE_NAME, 1, true, 10, 2).await;
+        let manager = managers.pop().unwrap();
+        let faults = manager.state.read().await.faults.clone();
+        faults.on_patch(Fault::MapResponse(Box::new(|lease: &mut Lease| {
+            if let Some(spec) = lease.spec.as_mut() {
+                spec.lease_duration_seconds = Some(1);
+            }
+        })));
+
+        assert!(manager.changed().await.unwrap());
+        // The deadline counts from the moment before the PATCH was sent, so it's at most 1 s after the return.
+        let returned_at = tokio::time::Instant::now();
+        let deadline = manager.leadership.deadline().expect("leadership must be confirmed");
+        assert!(
+            deadline <= returned_at + Duration::from_secs(1),
+            "deadline must follow the stored 1 s, not the requested 10 s: {:?} after the return",
+            deadline - returned_at
+        );
 
         manager.state.read().await.delete().await.unwrap();
     }

@@ -20,6 +20,9 @@ use std::{
 };
 use tokio::time::Instant;
 
+/// One-shot rewrite of the Lease returned by the real API call.
+pub(crate) type ResponseMap = Box<dyn FnOnce(&mut Lease) + Send>;
+
 /// One-shot asynchronous action executed right before the real API call.
 pub(crate) type Hook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
@@ -35,6 +38,10 @@ pub(crate) enum Fault {
     Before(Hook),
     /// Sleep, then perform the real call.
     Delay(Duration),
+    /// Perform the real call (the server applies it), then lose its response: return a connection error.
+    LoseResponse,
+    /// Perform the real call, then rewrite the returned Lease (e.g. like a mutating admission webhook would).
+    MapResponse(ResponseMap),
 }
 
 #[derive(Default)]
@@ -45,6 +52,8 @@ struct Inner {
     get_calls: usize,
     conflicts: usize,
     last_conflict_at: Option<Instant>,
+    lose_patch_response: bool,
+    map_patch_response: Option<ResponseMap>,
 }
 
 /// Shared, cloneable fault queue and call counters of a single `LeaseState`.
@@ -111,9 +120,35 @@ impl Faults {
         let fault = {
             let mut inner = self.inner.lock().unwrap();
             inner.patch_calls += 1;
-            inner.patch.pop_front()
+            match inner.patch.pop_front() {
+                Some(Fault::LoseResponse) => {
+                    inner.lose_patch_response = true;
+                    None
+                }
+                Some(Fault::MapResponse(map)) => {
+                    inner.map_patch_response = Some(map);
+                    None
+                }
+                fault => fault,
+            }
         };
         Self::apply(fault).await
+    }
+
+    /// Apply a pending [`Fault::LoseResponse`] or [`Fault::MapResponse`] to the result of the real `patch()` call.
+    pub(crate) fn after_patch(&self, result: Result<Lease, kube::Error>) -> Result<Lease, kube::Error> {
+        let mut inner = self.inner.lock().unwrap();
+        if std::mem::take(&mut inner.lose_patch_response) {
+            let reset = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "injected fault: response lost");
+            return Err(kube::Error::Service(Box::new(reset)));
+        }
+        match (inner.map_patch_response.take(), result) {
+            (Some(map), Ok(mut lease)) => {
+                map(&mut lease);
+                Ok(lease)
+            }
+            (_, result) => result,
+        }
     }
 
     /// Count a `get()` call and apply the next queued fault, if any.
@@ -130,7 +165,7 @@ impl Faults {
 
     async fn apply(fault: Option<Fault>) -> Option<kube::Error> {
         match fault? {
-            Fault::Pass => None,
+            Fault::Pass | Fault::LoseResponse | Fault::MapResponse(_) => None,
             Fault::Conflict => Some(api_error(409, "Conflict")),
             Fault::Status { code, reason } => Some(api_error(code, reason)),
             Fault::Before(hook) => {

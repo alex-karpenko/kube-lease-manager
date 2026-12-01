@@ -92,17 +92,43 @@ pub(crate) struct LeaseSnapshot {
 /// which is held across Kubernetes API calls.
 ///
 /// A blocking `std::sync::Mutex` is intentional (as recommended by Tokio for short critical sections):
-/// the guard is never held across an `.await`, every method only reads or replaces the guarded value,
+/// the guard is never held across an `.await`, every method only reads or replaces the guarded value
+/// (a revocation also bumps the counter of a `watch` channel, which never blocks on its receivers),
 /// so a worker thread can be blocked for nanoseconds at most. Lock order is always
 /// "state lock → this mutex" (never the reverse), so it can't deadlock.
 /// An async mutex would make the leadership checks wait again, which is what this type avoids.
+///
+/// Every revocation is also announced on a `tokio::sync::watch` channel (a revocation counter),
+/// so pending operations bounded by the leadership can be woken up instead of acting on stale assumptions.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Leadership(Arc<Mutex<Option<(String, Instant)>>>);
+pub(crate) struct Leadership(Arc<LeadershipInner>);
+
+#[derive(Debug)]
+struct LeadershipInner {
+    confirmed: Mutex<Option<(String, Instant)>>,
+    revocations: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for LeadershipInner {
+    fn default() -> Self {
+        Self {
+            confirmed: Mutex::new(None),
+            revocations: tokio::sync::watch::Sender::new(0),
+        }
+    }
+}
 
 impl Leadership {
     fn inner(&self) -> std::sync::MutexGuard<'_, Option<(String, Instant)>> {
         // The guarded value is always consistent, so a poisoned lock is safe to use.
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.0.confirmed.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Clear the confirmed leadership (if any) and announce the revocation.
+    fn clear(&self, inner: &mut Option<(String, Instant)>) {
+        if inner.take().is_some() {
+            self.0.revocations.send_modify(|count| *count = count.wrapping_add(1));
+        }
     }
 
     /// Record that `identity` has confirmed the lease by its own write, valid until `deadline`.
@@ -112,15 +138,21 @@ impl Leadership {
 
     /// Forget the confirmed leadership.
     pub(crate) fn revoke(&self) {
-        *self.inner() = None;
+        let mut inner = self.inner();
+        self.clear(&mut inner);
     }
 
     /// Forget the confirmed leadership unless the lease is (still) held by the same identity.
     fn revoke_unless_held_by(&self, holder: Option<&str>) {
         let mut inner = self.inner();
         if inner.as_ref().map(|(identity, _)| Some(identity.as_str())) != Some(holder) {
-            *inner = None;
+            self.clear(&mut inner);
         }
+    }
+
+    /// Subscribe to revocations: the receiver's `changed()` completes on the next revocation.
+    pub(crate) fn revocations(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.0.revocations.subscribe()
     }
 
     /// Deadline of the confirmed leadership, if any.
@@ -316,7 +348,12 @@ impl LeaseState {
         let now = Timestamp::now();
         let patch = if self.is_holder(&params.identity) {
             trace!("update our own lease");
-            renew_patch(self.observed_rv()?, now, params.duration)
+            let previous = self
+                .observed
+                .as_ref()
+                .and_then(|(_, renew)| renew.as_ref())
+                .map(|renew| renew.0);
+            renew_patch(self.observed_rv()?, next_renew_time(now, previous), params.duration)
         } else if !self.is_locked() || self.is_expired() || opts == LeaseLockOpts::Force {
             // Acquire an orphaned or expired lease (or force re-lock a locked one) atomically in a single
             // conditional Merge patch: if anybody wrote the lease after our sync, the API server
@@ -342,10 +379,20 @@ impl LeaseState {
         // apply it at any point before the response arrives.
         let t0 = Instant::now();
         let lease = self.write(params, &patch).await?;
-        self.leadership
-            .confirm(&params.identity, t0 + Duration::from_secs(params.duration));
+        // Confirm the leadership by what the API server has actually stored, not by what we've requested.
+        let deadline = confirmed_deadline(t0, Duration::from_secs(params.duration), &lease, &params.identity);
+        match deadline {
+            Some(deadline) => self.leadership.confirm(&params.identity, deadline),
+            None => self.leadership.revoke(),
+        }
         self.apply_lease(lease);
-        Ok(())
+        match deadline {
+            Some(_) => Ok(()),
+            None => Err(LeaseStateError::InconsistentState(format!(
+                "lease `{}` was written, but the response doesn't confirm `{}` as its holder",
+                self.lease_name, params.identity
+            ))),
+        }
     }
 
     pub(crate) async fn release(&mut self, params: &LeaseParams, opts: LeaseLockOpts) -> Result<(), LeaseStateError> {
@@ -356,8 +403,11 @@ impl LeaseState {
         if self.is_holder(&params.identity) || self.is_expired() || opts == LeaseLockOpts::Force {
             debug!(?params, ?opts, "release lock");
             let patch = release_patch(self.observed_rv()?);
-            let lease = self.write(params, &patch).await?;
+            // Give up the leadership *before* sending the release: once sent, it may be applied even if we never
+            // get the response, and another manager may acquire the lease. Only a new confirmed acquisition
+            // or renewal can make us the leader again.
             self.leadership.revoke();
+            let lease = self.write(params, &patch).await?;
             self.apply_lease(lease);
         }
 
@@ -384,6 +434,8 @@ impl LeaseState {
             Some(err) => Err(err),
             None => self.api.patch(&self.lease_name, &params, patch).await,
         };
+        #[cfg(test)]
+        let result = self.faults.after_patch(result);
 
         match result {
             Ok(lease) => Ok(normalize(lease)),
@@ -485,6 +537,38 @@ pub(crate) fn contender_expiry(observed_at: Instant, duration: Duration) -> Inst
         .checked_add(duration)
         .or_else(|| Instant::now().checked_add(duration))
         .unwrap_or(observed_at)
+}
+
+/// Leadership deadline confirmed by the response of our own acquire/renew PATCH sent at `t0`:
+/// `t0 + min(requested, stored duration)`, but only if the response shows `identity` as the holder
+/// with a renew time and a positive duration. The API server (e.g. a mutating admission webhook) may store
+/// something else than we've requested, and contenders time out on what is stored.
+fn confirmed_deadline(t0: Instant, requested: Duration, response: &Lease, identity: &str) -> Option<Instant> {
+    let spec = response.spec.as_ref()?;
+    if spec.holder_identity.as_deref() != Some(identity) || spec.renew_time.is_none() {
+        return None;
+    }
+    let stored = spec
+        .lease_duration_seconds
+        .and_then(|d| u64::try_from(d).ok())
+        .filter(|d| *d > 0)
+        .map(Duration::from_secs)?;
+    t0.checked_add(requested.min(stored))
+}
+
+/// Renew time for our own renewal: `now` at the microsecond precision of the stored `MicroTime`,
+/// but strictly later than the `previous` renew time. Contenders detect a renewal by a changed
+/// `(holderIdentity, renewTime)` pair, so a renewal must never repeat the previous value (e.g. after a clock step).
+fn next_renew_time(now: Timestamp, previous: Option<Timestamp>) -> Timestamp {
+    let now = Timestamp::from_microsecond(now.as_microsecond()).unwrap_or(now);
+    match previous.and_then(|previous| {
+        previous
+            .checked_add(k8s_openapi::jiff::SignedDuration::from_micros(1))
+            .ok()
+    }) {
+        Some(min) => now.max(min),
+        None => now,
+    }
 }
 
 /// Repair an inconsistent Lease (no holder, but renew/acquire time set): enforce a deterministic
@@ -1316,6 +1400,90 @@ mod tests {
         assert!(states[1].observed_at > renewed_observed_at, "holder change must reset");
 
         states[0].delete().await.unwrap();
+    }
+
+    fn lease_response(holder: Option<&str>, renew: bool, duration: Option<i32>) -> Lease {
+        Lease {
+            metadata: ObjectMeta::default(),
+            spec: Some(LeaseSpec {
+                holder_identity: holder.map(str::to_string),
+                renew_time: renew.then(|| MicroTime(Timestamp::now())),
+                lease_duration_seconds: duration,
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn confirmed_deadline_uses_requested_duration() {
+        let t0 = Instant::now();
+        let response = lease_response(Some("id"), true, Some(10));
+        let deadline = confirmed_deadline(t0, Duration::from_secs(10), &response, "id");
+        assert_eq!(deadline, Some(t0 + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn confirmed_deadline_is_capped_by_stored_duration() {
+        let t0 = Instant::now();
+        let response = lease_response(Some("id"), true, Some(1));
+        let deadline = confirmed_deadline(t0, Duration::from_secs(10), &response, "id");
+        assert_eq!(deadline, Some(t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn confirmed_deadline_rejects_unconfirmed_responses() {
+        let t0 = Instant::now();
+        let requested = Duration::from_secs(10);
+        for (response, case) in [
+            (lease_response(Some("other"), true, Some(10)), "foreign holder"),
+            (lease_response(None, true, Some(10)), "no holder"),
+            (lease_response(Some("id"), false, Some(10)), "no renewTime"),
+            (lease_response(Some("id"), true, None), "no duration"),
+            (lease_response(Some("id"), true, Some(0)), "zero duration"),
+            (lease_response(Some("id"), true, Some(-5)), "negative duration"),
+        ] {
+            assert_eq!(confirmed_deadline(t0, requested, &response, "id"), None, "{case}");
+        }
+        let no_spec = Lease::default();
+        assert_eq!(confirmed_deadline(t0, requested, &no_spec, "id"), None, "no spec");
+    }
+
+    fn micros(us: i64) -> Timestamp {
+        Timestamp::from_microsecond(us).unwrap()
+    }
+
+    #[test]
+    fn next_renew_time_uses_now_when_later() {
+        assert_eq!(
+            next_renew_time(micros(2_000_000), Some(micros(1_000_000))),
+            micros(2_000_000)
+        );
+        assert_eq!(next_renew_time(micros(2_000_000), None), micros(2_000_000));
+    }
+
+    #[test]
+    fn next_renew_time_advances_on_repeated_clock_reading() {
+        assert_eq!(
+            next_renew_time(micros(1_000_000), Some(micros(1_000_000))),
+            micros(1_000_001)
+        );
+    }
+
+    #[test]
+    fn next_renew_time_advances_on_backward_clock_step() {
+        assert_eq!(
+            next_renew_time(micros(500_000), Some(micros(1_000_000))),
+            micros(1_000_001)
+        );
+    }
+
+    #[test]
+    fn next_renew_time_compares_at_microsecond_precision() {
+        // Later than the previous one by 500 ns, but equal after truncation to microseconds (as stored).
+        let now = micros(1_000_000)
+            .checked_add(k8s_openapi::jiff::SignedDuration::from_nanos(500))
+            .unwrap();
+        assert_eq!(next_renew_time(now, Some(micros(1_000_000))), micros(1_000_001));
     }
 
     #[test]
