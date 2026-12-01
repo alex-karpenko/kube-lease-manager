@@ -413,7 +413,8 @@ impl LeaseState {
 
         let now = Timestamp::now();
         // For a renewal, the renew time we've last observed: the new one must be strictly later.
-        let previous_renew_time = if self.is_holder(&params.identity) {
+        let renewing = self.is_holder(&params.identity);
+        let previous_renew_time = if renewing {
             self.observed.as_ref().and_then(|observed| observed.renew_time.clone())
         } else {
             None
@@ -448,12 +449,17 @@ impl LeaseState {
         let t0 = Instant::now();
         let lease = self.write(params, &patch).await?;
         // Confirm the leadership by what the API server has actually stored, not by what we've requested.
+        let write = if renewing {
+            Write::Renewal(previous_renew_time.as_ref())
+        } else {
+            Write::Acquisition(next_transitions(self.transitions))
+        };
         let deadline = confirmed_deadline(
             t0,
             Duration::from_secs(params.duration),
             &lease,
             &params.identity,
-            previous_renew_time.as_ref(),
+            write,
         );
         match deadline {
             Some(deadline) => self.leadership.confirm(&params.identity, t0, deadline),
@@ -613,6 +619,21 @@ pub(crate) fn contender_expiry(observed_at: Instant, duration: Duration) -> Inst
         .unwrap_or(observed_at)
 }
 
+/// Kind of our own write, for [`confirmed_deadline`].
+#[derive(Debug, Clone, Copy)]
+enum Write<'a> {
+    /// A renewal: the stored renew time must be later than the `previous` one (if any).
+    Renewal(Option<&'a MicroTime>),
+    /// An acquisition: the stored `leaseTransitions` must be the value we've sent.
+    Acquisition(i32),
+}
+
+/// Next value of `leaseTransitions`: wraps to 0 after `i32::MAX` instead of saturating, since contenders
+/// detect a new term by a changed counter (see [`Observation`]).
+fn next_transitions(current: i32) -> i32 {
+    current.checked_add(1).unwrap_or(0)
+}
+
 /// Leadership deadline confirmed by the response of our own acquire/renew PATCH sent at `t0`:
 /// `t0 + min(requested, stored duration)`, but only if the response shows `identity` as the holder
 /// with a renew time and a positive duration. The API server (e.g. a mutating admission webhook) may store
@@ -622,17 +643,20 @@ fn confirmed_deadline(
     requested: Duration,
     response: &Lease,
     identity: &str,
-    previous_renew_time: Option<&MicroTime>,
+    write: Write<'_>,
 ) -> Option<Instant> {
     let spec = response.spec.as_ref()?;
     if spec.holder_identity.as_deref() != Some(identity) {
         return None;
     }
-    // Contenders detect a renewal only by a changed renewTime: a renewal that hasn't advanced it
-    // (e.g. the server kept the previous value) is invisible to them and must not extend our leadership.
+    // Contenders detect a new term only by a changed observation (see [`Observation`]): a write the server didn't
+    // store as sent (e.g. it kept the previous renewTime or counter) may be invisible to them and must not
+    // confirm our leadership.
     let renew_time = spec.renew_time.as_ref()?;
-    if previous_renew_time.is_some_and(|previous| renew_time.0 <= previous.0) {
-        return None;
+    match write {
+        Write::Renewal(Some(previous)) if renew_time.0 <= previous.0 => return None,
+        Write::Acquisition(transitions) if spec.lease_transitions != Some(transitions) => return None,
+        _ => {}
     }
     let stored = spec
         .lease_duration_seconds
@@ -707,7 +731,7 @@ fn acquire_patch(
             "renewTime": MicroTime(now),
             "holderIdentity": identity,
             "leaseDurationSeconds": duration,
-            "leaseTransitions": current_transitions.saturating_add(1),
+            "leaseTransitions": next_transitions(current_transitions),
         },
     }))
 }
@@ -1404,20 +1428,46 @@ mod tests {
         states[0].delete().await.unwrap();
     }
 
-    /// Review round 5, #1: B observes A's first term, then misses A's release and re-acquisition, and the server
-    /// stores the same renewTime for the new term. The new term (new `leaseTransitions`) must restart B's
-    /// observation: A keeps its full new term.
+    /// Review round 5, #1: a missed re-acquisition (same holder and renewTime, new `leaseTransitions`)
+    /// restarts the observation.
     #[tokio::test]
     #[ignore = "needs docker"]
     async fn missed_reacquisition_restarts_observation() {
-        const LEASE_NAME: &str = "missed-reacquisition-restarts-observation-test";
-        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+        assert_missed_reacquisition_restarts_observation("missed-reacquisition-restarts-observation-test", None).await;
+    }
 
-        let (params, mut states) = setup_simple_leaders_vec(LEASE_NAME, 2, true).await;
+    /// Review round 6, #1: the same with `leaseTransitions` at `i32::MAX`: the counter must still change.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn missed_reacquisition_restarts_observation_at_max_transitions() {
+        assert_missed_reacquisition_restarts_observation(
+            "missed-reacquisition-at-max-transitions-test",
+            Some(i32::MAX),
+        )
+        .await;
+    }
+
+    /// B observes A's first term, then misses A's release and re-acquisition, and the server stores the same
+    /// renewTime for the new term. The new term must restart B's observation: A keeps its full new term.
+    /// `initial_transitions` presets `leaseTransitions` before A's first acquisition.
+    async fn assert_missed_reacquisition_restarts_observation(
+        lease_name: &'static str,
+        initial_transitions: Option<i32>,
+    ) {
+        let _dropper = LeaseDropper::new(lease_name, TEST_NAMESPACE);
+
+        let (params, mut states) = setup_simple_leaders_vec(lease_name, 2, true).await;
+        if let Some(transitions) = initial_transitions {
+            let api = Api::<Lease>::namespaced(init().await, TEST_NAMESPACE);
+            let patch = serde_json::json!({ "spec": { "leaseTransitions": transitions } });
+            api.patch(lease_name, &PatchParams::default(), &Patch::Merge(&patch))
+                .await
+                .unwrap();
+        }
         states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
         states[1].sync(LeaseLockOpts::Force).await.unwrap(); // B observes A's first term
         let api = Api::<Lease>::namespaced(init().await, TEST_NAMESPACE);
-        let first_renew_time = api.get(LEASE_NAME).await.unwrap().spec.unwrap().renew_time.unwrap();
+        let first_renew_time = api.get(lease_name).await.unwrap().spec.unwrap().renew_time.unwrap();
 
         tokio::time::sleep(Duration::from_millis(1500)).await;
 
@@ -1428,7 +1478,7 @@ mod tests {
             Box::pin(async move {
                 let patch = serde_json::json!({ "spec": { "renewTime": first_renew_time } });
                 restore
-                    .patch(LEASE_NAME, &PatchParams::default(), &Patch::Merge(&patch))
+                    .patch(lease_name, &PatchParams::default(), &Patch::Merge(&patch))
                     .await
                     .expect("restoring renewTime must succeed")
             })
@@ -1587,7 +1637,7 @@ mod tests {
     fn confirmed_deadline_uses_requested_duration() {
         let t0 = Instant::now();
         let response = lease_response(Some("id"), true, Some(10));
-        let deadline = confirmed_deadline(t0, Duration::from_secs(10), &response, "id", None);
+        let deadline = confirmed_deadline(t0, Duration::from_secs(10), &response, "id", Write::Renewal(None));
         assert_eq!(deadline, Some(t0 + Duration::from_secs(10)));
     }
 
@@ -1595,7 +1645,7 @@ mod tests {
     fn confirmed_deadline_is_capped_by_stored_duration() {
         let t0 = Instant::now();
         let response = lease_response(Some("id"), true, Some(1));
-        let deadline = confirmed_deadline(t0, Duration::from_secs(10), &response, "id", None);
+        let deadline = confirmed_deadline(t0, Duration::from_secs(10), &response, "id", Write::Renewal(None));
         assert_eq!(deadline, Some(t0 + Duration::from_secs(1)));
     }
 
@@ -1611,10 +1661,18 @@ mod tests {
             (lease_response(Some("id"), true, Some(0)), "zero duration"),
             (lease_response(Some("id"), true, Some(-5)), "negative duration"),
         ] {
-            assert_eq!(confirmed_deadline(t0, requested, &response, "id", None), None, "{case}");
+            assert_eq!(
+                confirmed_deadline(t0, requested, &response, "id", Write::Renewal(None)),
+                None,
+                "{case}"
+            );
         }
         let no_spec = Lease::default();
-        assert_eq!(confirmed_deadline(t0, requested, &no_spec, "id", None), None, "no spec");
+        assert_eq!(
+            confirmed_deadline(t0, requested, &no_spec, "id", Write::Renewal(None)),
+            None,
+            "no spec"
+        );
     }
 
     #[test]
@@ -1627,17 +1685,17 @@ mod tests {
         let later = MicroTime(returned.0 + k8s_openapi::jiff::SignedDuration::from_micros(1));
 
         assert_eq!(
-            confirmed_deadline(t0, requested, &response, "id", Some(&earlier)),
+            confirmed_deadline(t0, requested, &response, "id", Write::Renewal(Some(&earlier))),
             Some(t0 + requested),
             "advanced renewTime confirms the renewal"
         );
         assert_eq!(
-            confirmed_deadline(t0, requested, &response, "id", Some(&returned)),
+            confirmed_deadline(t0, requested, &response, "id", Write::Renewal(Some(&returned))),
             None,
             "unchanged renewTime must not confirm the renewal"
         );
         assert_eq!(
-            confirmed_deadline(t0, requested, &response, "id", Some(&later)),
+            confirmed_deadline(t0, requested, &response, "id", Write::Renewal(Some(&later))),
             None,
             "earlier renewTime must not confirm the renewal"
         );
@@ -1700,6 +1758,24 @@ mod tests {
         );
 
         states[0].delete().await.unwrap();
+    }
+
+    #[test]
+    fn confirmed_deadline_requires_stored_transitions_on_acquisition() {
+        let t0 = Instant::now();
+        let requested = Duration::from_secs(10);
+        let mut response = lease_response(Some("id"), true, Some(10));
+        response.spec.as_mut().unwrap().lease_transitions = Some(4);
+        assert_eq!(
+            confirmed_deadline(t0, requested, &response, "id", Write::Acquisition(4)),
+            Some(t0 + requested),
+            "stored counter matches: confirmed"
+        );
+        assert_eq!(
+            confirmed_deadline(t0, requested, &response, "id", Write::Acquisition(5)),
+            None,
+            "stored counter differs from the sent one: not confirmed"
+        );
     }
 
     fn micros(us: i64) -> Timestamp {
@@ -1805,11 +1881,14 @@ mod tests {
     }
 
     #[test]
-    fn acquire_patch_saturates_transitions() {
+    fn acquire_patch_wraps_transitions() {
+        // The counter must always change (contenders compare it for equality), so it wraps instead of saturating.
         let Patch::Merge(v) = acquire_patch("42", Timestamp::now(), "id", 7, i32::MAX) else {
             panic!("acquire patch must be a Merge patch");
         };
-        assert_eq!(v["spec"]["leaseTransitions"], i32::MAX);
+        assert_eq!(v["spec"]["leaseTransitions"], 0);
+        assert_eq!(next_transitions(i32::MAX), 0);
+        assert_eq!(next_transitions(3), 4);
     }
 
     #[test]

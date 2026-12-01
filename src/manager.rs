@@ -938,22 +938,14 @@ impl LeaseManager {
 }
 
 /// When to renew a leadership confirmed at `confirmed_at` until `deadline`, with the `requested` duration:
-/// `grace` before the deadline, with `grace` scaled down in proportion if the confirmed term is shorter than
-/// requested (e.g. the API server stored a shorter duration).
-///
-/// The interval between renewals is never shorter than `min(term / 2, requested - grace)`: the configured
-/// interval, but at most half of the confirmed term. Normal terms are unaffected; a shortened term
-/// (at least 1 s, as stored in whole seconds) is renewed at most twice per term.
+/// `grace` before the deadline. If the confirmed term is shorter than requested (e.g. the API server stored
+/// a shorter duration), the lead is capped at half of the term: the renewal still has half of the term
+/// to complete, and a shortened term (at least 1 s, as stored in whole seconds) is renewed at most twice per term.
+/// Normal terms are unaffected: the interval between renewals is `requested - grace` (at least 1 s).
 fn renew_at(confirmed_at: Instant, deadline: Instant, grace: Duration, requested: Duration) -> Instant {
     let term = deadline.saturating_duration_since(confirmed_at);
-    let lead = if term >= requested || requested.is_zero() {
-        grace
-    } else {
-        grace.mul_f64(term.as_secs_f64() / requested.as_secs_f64())
-    };
-    let min_interval = (term / 2).min(requested.saturating_sub(grace));
-    let interval = term.saturating_sub(lead).max(min_interval).min(term);
-    confirmed_at.checked_add(interval).unwrap_or(deadline)
+    let lead = if term >= requested { grace } else { grace.min(term / 2) };
+    deadline.checked_sub(lead.min(term)).unwrap_or(confirmed_at)
 }
 
 pub(crate) fn random_string(len: usize) -> String {
@@ -2696,6 +2688,57 @@ mod tests {
         assert!(still_leader, "the leadership must be kept by the spaced renewals");
     }
 
+    /// Review round 6, #2: a shortened term with a short grace (1 s of 3,600 s requested, 1 s stored) must leave
+    /// enough time for the renewal to complete: half of the term.
+    #[test]
+    fn renew_at_leaves_half_a_shortened_term_for_the_renewal() {
+        let confirmed_at = Instant::now();
+        let deadline = confirmed_at + Duration::from_secs(1);
+        let (grace, requested) = (Duration::from_secs(1), Duration::from_secs(3600));
+        assert_eq!(
+            renew_at(confirmed_at, deadline, grace, requested),
+            deadline - Duration::from_millis(500)
+        );
+    }
+
+    /// Review round 6, #2: with a stored duration of 1 s (3,600 s requested, grace 1 s) and 10 ms PATCH latency,
+    /// the leadership must be kept continuously.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn leadership_is_continuous_with_short_grace_and_shortened_stored_duration() {
+        const LEASE_NAME: &str = "leadership-continuous-short-grace-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let mut managers = setup_custom_managers_vec(LEASE_NAME, 1, true, 3600, 1).await;
+        let manager = managers.pop().unwrap();
+        let faults = manager.state.read().await.faults.clone();
+        for _ in 0..200 {
+            faults.on_patch(Fault::After(Box::new(|mut lease: Lease| {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    if let Some(spec) = lease.spec.as_mut() {
+                        spec.lease_duration_seconds = Some(1);
+                    }
+                    lease
+                })
+            })));
+        }
+
+        let (mut rx, handle) = manager.watch().await;
+        assert!(wait_for_leadership(&mut rx, true, Duration::from_secs(10)).await);
+        let patches = faults.patch_calls();
+        let lost = wait_for_leadership(&mut rx, false, Duration::from_secs(4)).await;
+        let writes = faults.patch_calls() - patches;
+
+        drop(rx);
+        let abort = handle.abort_handle();
+        if tokio::time::timeout(Duration::from_secs(5), handle).await.is_err() {
+            abort.abort();
+        }
+        assert!(!lost, "the leadership must be kept continuously");
+        assert!(writes <= 10, "{writes} writes in 4 s: renewals must stay spaced out");
+    }
+
     #[test]
     fn renew_at_uses_grace_for_the_requested_term() {
         let confirmed_at = Instant::now();
@@ -2711,13 +2754,19 @@ mod tests {
     }
 
     #[test]
-    fn renew_at_scales_grace_with_a_shortened_term() {
+    fn renew_at_caps_grace_at_half_a_shortened_term() {
         let confirmed_at = Instant::now();
         let deadline = confirmed_at + Duration::from_secs(1);
         let (grace, requested) = (Duration::from_secs(1), Duration::from_secs(10));
         assert_eq!(
             renew_at(confirmed_at, deadline, grace, requested),
-            confirmed_at + Duration::from_millis(900)
+            confirmed_at + Duration::from_millis(500)
+        );
+        // A grace shorter than half of the shortened term is kept as is.
+        let deadline = confirmed_at + Duration::from_secs(5);
+        assert_eq!(
+            renew_at(confirmed_at, deadline, grace, requested),
+            deadline - Duration::from_secs(1)
         );
     }
 
@@ -2759,7 +2808,7 @@ mod tests {
         if tokio::time::timeout(Duration::from_secs(5), handle).await.is_err() {
             abort.abort();
         }
-        // One renewal per ~0.9 s (grace scaled to the 1 s stored duration): ~4 in 3 s.
+        // One renewal per half of the 1 s stored duration: ~6 in 3 s.
         assert!(writes <= 8, "{writes} writes in 3 s: renewals must stay spaced out");
         assert!(still_leader, "the leadership must be kept by the spaced renewals");
     }
