@@ -939,8 +939,9 @@ impl LeaseManager {
 
 /// When to renew a leadership confirmed at `confirmed_at` until `deadline`, with the `requested` duration:
 /// `grace` before the deadline. If the confirmed term is shorter than requested (e.g. the API server stored
-/// a shorter duration), the lead is capped at half of the term: the renewal still has half of the term
-/// to complete, and a shortened term (at least 1 s, as stored in whole seconds) is renewed at most twice per term.
+/// a shorter duration), the lead is `min(grace, term / 2)`: the renewal has `grace` or half of the term
+/// (whichever is shorter) to complete, and a shortened term (at least 1 s, as stored in whole seconds)
+/// is renewed at most twice per term.
 /// Normal terms are unaffected: the interval between renewals is `requested - grace` (at least 1 s).
 fn renew_at(confirmed_at: Instant, deadline: Instant, grace: Duration, requested: Duration) -> Instant {
     let term = deadline.saturating_duration_since(confirmed_at);
