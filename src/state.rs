@@ -11,6 +11,7 @@ use std::{
     fmt::Debug,
     time::{Duration, SystemTime},
 };
+use tokio::time::Instant;
 use tracing::{debug, trace};
 
 /// Represents actual Lease state.
@@ -22,12 +23,24 @@ pub(crate) struct LeaseState {
     lease_name: String,
     /// Identity of the current Lease holder, if it's locked now.
     pub(crate) holder: Option<String>,
-    /// Time of the potential state expiration.
-    pub(crate) expiry: SystemTime,
+    /// Time of the potential state expiration (monotonic), see [`contender_expiry`].
+    pub(crate) expiry: Instant,
+    /// Last observed `(holderIdentity, renewTime)` pair: `observed_at` is reset only when it changes.
+    observed: Option<(Option<String>, Option<MicroTime>)>,
+    /// Monotonic time of the first observation of the current `observed` pair.
+    observed_at: Instant,
+    /// Tolerated clock skew between us and the other lease writers, see [`contender_expiry`].
+    skew_margin: Duration,
     /// Transitions count.
     transitions: i32,
     /// Last observed resourceVersion, used for optimistic concurrency control.
     resource_version: Option<String>,
+    /// Monotonic end of our leadership: `t0 + duration`, where `t0` is the moment right before
+    /// our last successful acquire/renew PATCH was sent. `None` if we haven't confirmed the lock ourselves.
+    pub(crate) leader_deadline: Option<Instant>,
+    /// Test-only fault injection and call counters.
+    #[cfg(test)]
+    pub(crate) faults: crate::tests::faults::Faults,
 }
 
 /// Represents `kube-lease` specific errors.
@@ -60,10 +73,26 @@ pub enum LeaseStateError {
     InconsistentState(String),
 }
 
+/// Consistent point-in-time view of the local lease state, taken under a single lock guard.
+#[derive(Debug, Clone)]
+pub(crate) struct LeaseSnapshot {
+    /// Identity of the holder, if the lease is locked.
+    pub(crate) holder: Option<String>,
+    /// Whether the lease has expired at the time of the snapshot.
+    pub(crate) expired: bool,
+    /// Time of the potential state expiration (monotonic).
+    pub(crate) expiry: Instant,
+    /// Monotonic end of our leadership, see [`LeaseState::leader_deadline`].
+    pub(crate) leader_deadline: Option<Instant>,
+}
+
 /// A deterministic prefix for unknown lease holder identity for inconsistent lease specifications.
 const INCONSISTENT_LEASE_HOLDER_IDENTITY_PREFIX: &str = "inconsistent-identity-";
 
 /// Options to use for operations with lock.
+///
+/// The manager uses `Soft` only; `Force` (lock or release regardless of the current holder) is kept
+/// for tests and for a possible future public force API.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum LeaseLockOpts {
     #[default]
@@ -85,18 +114,30 @@ impl LeaseState {
             api,
             lease_name: lease_name.into(),
             holder: None,
-            expiry: SystemTime::now().checked_sub(Duration::from_nanos(1)).unwrap(),
+            expiry: Instant::now(),
+            observed: None,
+            observed_at: Instant::now(),
+            skew_margin: Duration::ZERO,
             transitions: 0,
             resource_version: None,
+            leader_deadline: None,
+            #[cfg(test)]
+            faults: Default::default(),
         };
 
         state.create(create_mode).await?;
         Ok(state)
     }
 
+    /// Set the tolerated clock skew between us and the other lease writers (default: zero).
+    pub(crate) fn with_skew_margin(mut self, margin: Duration) -> Self {
+        self.skew_margin = margin;
+        self
+    }
+
     /// Check if the current state is still valid.
     pub(crate) fn is_expired(&self) -> bool {
-        SystemTime::now() > self.expiry
+        Instant::now() >= self.expiry
     }
 
     /// Check if the current holder is the same as the `other` parameter.
@@ -108,6 +149,22 @@ impl LeaseState {
         }
     }
 
+    /// Take a consistent snapshot of the local state.
+    pub(crate) fn snapshot(&self) -> LeaseSnapshot {
+        LeaseSnapshot {
+            holder: self.holder.clone(),
+            expired: self.is_expired(),
+            expiry: self.expiry,
+            leader_deadline: self.leader_deadline,
+        }
+    }
+
+    /// Check if `identity` holds the lease *and* its leadership is confirmed by our own write
+    /// within the last lease duration (monotonic clock).
+    pub(crate) fn is_leader_valid(&self, identity: &str) -> bool {
+        self.is_holder(identity) && self.leader_deadline.is_some_and(|deadline| Instant::now() < deadline)
+    }
+
     /// Check if the current holder is set to something.
     pub(crate) fn is_locked(&self) -> bool {
         self.holder.is_some()
@@ -115,7 +172,9 @@ impl LeaseState {
 
     /// Retrieve the actual state from the cluster.
     pub(crate) async fn sync(&mut self, opts: LeaseLockOpts) -> Result<(), LeaseStateError> {
-        if opts == LeaseLockOpts::Force || self.is_expired() {
+        // Never trust local state that has not been confirmed by the API server (no observed resourceVersion):
+        // the expiry check alone is not enough, e.g. after a backward wall-clock step.
+        if opts == LeaseLockOpts::Force || self.resource_version.is_none() || self.is_expired() {
             debug!(?opts, lease = %self.lease_name, "sync lease state");
             let result = self.get().await;
 
@@ -124,113 +183,111 @@ impl LeaseState {
                 debug!(lease = %self.lease_name, "erasing state because lease doesn't exists");
                 self.holder = None;
                 self.transitions = 0;
-                self.expiry = SystemTime::now().checked_sub(Duration::from_nanos(1)).unwrap();
+                self.expiry = Instant::now();
+                self.observed = None;
                 self.resource_version = None;
 
                 return Err(result.err().unwrap());
             }
 
-            let lease = result?;
-            // Always capture the latest resourceVersion for OCC patches.
-            self.resource_version = lease.metadata.resource_version.clone();
-
-            if let Some(spec) = lease.spec {
-                self.holder = spec.holder_identity;
-                self.transitions = spec.lease_transitions.unwrap_or(0);
-                self.expiry = {
-                    let renew = spec.renew_time;
-                    let duration = spec
-                        .lease_duration_seconds
-                        .map(|d| Duration::from_secs(d as DurationSeconds));
-
-                    if let (Some(renew), Some(duration)) = (renew, duration) {
-                        let renew: SystemTime = renew.0.into();
-                        renew.checked_add(duration).unwrap()
-                    } else {
-                        SystemTime::now().checked_sub(Duration::from_nanos(1)).unwrap()
-                    }
-                };
-            } else {
-                // Empty spec in the Lease
-                debug!(lease = %self.lease_name, "lease `spec` field is empty");
-                self.holder = None;
-                self.transitions = 0;
-                self.expiry = SystemTime::now().checked_sub(Duration::from_nanos(1)).unwrap();
-            }
+            self.apply_lease(result?);
         }
 
         Ok(())
     }
 
-    pub(crate) async fn lock(&mut self, params: &LeaseParams, opts: LeaseLockOpts) -> Result<(), LeaseStateError> {
-        // Soft skips the sync when local state is not expired (holder-renewal path).
-        // This is intentional: lock() always ends with sync(Force), keeping resource_version
-        // current after each successful call. A stale RV from a concurrent Force-steal surfaces
-        // as LockConflict, which the caller (changed()) handles with a force-sync and backoff.
-        self.sync(opts).await?;
+    /// Update the local state from an observed (normalized) Lease: a GET or PATCH response.
+    fn apply_lease(&mut self, lease: Lease) {
+        // Always capture the latest resourceVersion for OCC patches.
+        self.resource_version = lease.metadata.resource_version;
 
-        let lease_duration_seconds = params.duration;
-        let now = Timestamp::now();
+        let spec = lease.spec.unwrap_or_else(|| {
+            debug!(lease = %self.lease_name, "lease `spec` field is empty");
+            Default::default()
+        });
 
-        // Build metadata carrying the resourceVersion precondition for OCC.
-        // Absent resourceVersion means unconditional write (only on first-ever sync).
-        let meta = match &self.resource_version {
-            Some(rv) => serde_json::json!({ "resourceVersion": rv }),
-            None => serde_json::json!({}),
+        let now_mono = Instant::now();
+        let observation = (spec.holder_identity.clone(), spec.renew_time.clone());
+        if self.observed.as_ref() != Some(&observation) {
+            self.observed_at = now_mono;
+        }
+
+        // Missing renewTime or a non-positive duration means the lease is expired.
+        let duration = spec
+            .lease_duration_seconds
+            .and_then(|d| u64::try_from(d).ok())
+            .filter(|d| *d > 0)
+            .map(Duration::from_secs);
+        self.expiry = match (&spec.renew_time, duration) {
+            (Some(renew), Some(duration)) => contender_expiry(
+                now_mono,
+                SystemTime::now(),
+                self.observed_at,
+                renew.0.into(),
+                duration,
+                self.skew_margin,
+            ),
+            _ => now_mono,
         };
 
+        self.observed = Some(observation);
+        self.holder = spec.holder_identity;
+        self.transitions = spec.lease_transitions.unwrap_or(0);
+    }
+
+    /// Last observed resourceVersion, required by every write (fail closed: never write unconditionally).
+    fn observed_rv(&self) -> Result<&str, LeaseStateError> {
+        self.resource_version.as_deref().ok_or_else(|| {
+            LeaseStateError::InconsistentState(format!(
+                "resourceVersion of lease `{}` is unknown; refusing unconditional write",
+                self.lease_name
+            ))
+        })
+    }
+
+    pub(crate) async fn lock(&mut self, params: &LeaseParams, opts: LeaseLockOpts) -> Result<(), LeaseStateError> {
+        // Soft skips the sync when local state is confirmed and not expired (holder-renewal path).
+        // This is intentional: a successful PATCH returns the updated Lease, which keeps resource_version
+        // current after each successful call. A stale RV from a concurrent write surfaces
+        // as LockConflict, which the callers (changed() and release()) handle.
+        //
+        // On the orphan path `changed()` has just synced softly too, so an expired local state costs two GETs.
+        // This is accepted: skipping this sync would make the acquisition decision on stale "expired" state
+        // and turn successful takeovers into 409 conflicts.
+        self.sync(opts).await?;
+
+        let now = Timestamp::now();
         let patch = if self.is_holder(&params.identity) {
             trace!("update our own lease");
-            serde_json::json!({
-                "apiVersion": "coordination.k8s.io/v1",
-                "kind": "Lease",
-                "metadata": meta,
-                "spec": {
-                    "renewTime": MicroTime(now),
-                    "leaseDurationSeconds": lease_duration_seconds,
-                },
-            })
-        } else if !self.is_locked() {
-            // Acquire an orphaned lease atomically in a single Merge patch.
-            // The resourceVersion precondition ensures only one concurrent acquirer wins;
-            // the loser receives 409 → LockConflict → backoff.
-            trace!("try to lock orphaned lease");
-            serde_json::json!({
-                "apiVersion": "coordination.k8s.io/v1",
-                "kind": "Lease",
-                "metadata": meta,
-                "spec": {
-                    "acquireTime": MicroTime(now),
-                    "renewTime": MicroTime(now),
-                    "holderIdentity": params.identity,
-                    "leaseDurationSeconds": lease_duration_seconds,
-                    "leaseTransitions": self.transitions + 1,
-                },
-            })
-        } else if opts == LeaseLockOpts::Force {
-            // Unlike the old SSA approach (which was truly unconditional), Merge patches
-            // carry resourceVersion for OCC: a concurrent patch between sync and this PATCH
-            // yields LockConflict, so callers must handle and retry with a fresh sync.
-            trace!("try to force re-lock locked lease");
-            serde_json::json!({
-                "apiVersion": "coordination.k8s.io/v1",
-                "kind": "Lease",
-                "metadata": meta,
-                "spec": {
-                    "acquireTime": MicroTime(now),
-                    "renewTime": MicroTime(now),
-                    "holderIdentity": params.identity,
-                    "leaseDurationSeconds": lease_duration_seconds,
-                    "leaseTransitions": self.transitions + 1,
-                },
-            })
+            renew_patch(self.observed_rv()?, now, params.duration)
+        } else if !self.is_locked() || self.is_expired() || opts == LeaseLockOpts::Force {
+            // Acquire an orphaned or expired lease (or force re-lock a locked one) atomically in a single
+            // conditional Merge patch: if anybody wrote the lease after our sync, the API server
+            // rejects it with 409 → LockConflict. An expired local state always comes from a fresh GET
+            // here (sync above re-reads expired state), so a valid foreign lock is never taken over softly.
+            trace!(
+                force = opts == LeaseLockOpts::Force,
+                expired = self.is_expired(),
+                "try to acquire lease"
+            );
+            acquire_patch(
+                self.observed_rv()?,
+                now,
+                &params.identity,
+                params.duration,
+                self.transitions,
+            )
         } else {
             return Ok(());
         };
 
-        let patch = Patch::Merge(patch);
-        self.patch(params, &patch).await?;
-        self.sync(LeaseLockOpts::Force).await
+        // Leadership is counted from the moment *before* the request was sent: the API server may
+        // apply it at any point before the response arrives.
+        let t0 = Instant::now();
+        let lease = self.patch(params, &patch).await?;
+        self.leader_deadline = Some(t0 + Duration::from_secs(params.duration));
+        self.apply_lease(lease);
+        Ok(())
     }
 
     pub(crate) async fn release(&mut self, params: &LeaseParams, opts: LeaseLockOpts) -> Result<(), LeaseStateError> {
@@ -240,36 +297,26 @@ impl LeaseState {
 
         if self.is_holder(&params.identity) || self.is_expired() || opts == LeaseLockOpts::Force {
             debug!(?params, ?opts, "release lock");
-
-            let meta = match &self.resource_version {
-                Some(rv) => serde_json::json!({ "resourceVersion": rv }),
-                None => serde_json::json!({}),
-            };
-
-            let patch = serde_json::json!({
-                "apiVersion": "coordination.k8s.io/v1",
-                "kind": "Lease",
-                "metadata": meta,
-                "spec": {
-                    "acquireTime": null,
-                    "renewTime": null,
-                    "holderIdentity": null,
-                    "leaseDurationSeconds": null,
-                }
-            });
-
-            let patch = Patch::Merge(patch);
-            self.patch(params, &patch).await?;
+            let patch = release_patch(self.observed_rv()?);
+            let lease = self.patch(params, &patch).await?;
+            self.leader_deadline = None;
+            self.apply_lease(lease);
         }
 
-        self.sync(LeaseLockOpts::Force).await
+        Ok(())
     }
 
-    pub(crate) async fn patch<P>(&self, params: &LeaseParams, patch: &Patch<P>) -> Result<(), LeaseStateError>
+    /// Patch the Lease, returning the updated (normalized) Lease from the response.
+    pub(crate) async fn patch<P>(&self, params: &LeaseParams, patch: &Patch<P>) -> Result<Lease, LeaseStateError>
     where
         P: Serialize + Debug,
     {
         debug!(?patch, "patch lease");
+
+        #[cfg(test)]
+        if let Some(err) = self.faults.intercept_patch().await {
+            return Err(err);
+        }
 
         let params = PatchParams {
             field_manager: Some(params.field_manager()),
@@ -277,9 +324,11 @@ impl LeaseState {
         };
 
         match self.api.patch(&self.lease_name, &params, patch).await {
-            Ok(_) => Ok(()),
+            Ok(lease) => Ok(normalize(lease)),
             Err(kube::Error::Api(err)) if err.reason == "Conflict" && err.code == 409 => {
                 debug!(error = ?err, "conflict detected while patching");
+                #[cfg(test)]
+                self.faults.record_conflict();
                 Err(LeaseStateError::LockConflict)
             }
             Err(err) => Err(LeaseStateError::KubeError(err)),
@@ -287,34 +336,16 @@ impl LeaseState {
     }
 
     pub(crate) async fn get(&self) -> Result<Lease, LeaseStateError> {
+        #[cfg(test)]
+        if let Some(err) = self.faults.intercept_get().await {
+            return Err(err);
+        }
+
         let result = self.api.get(&self.lease_name).await;
 
-        // Map error is it doesn't exists
+        // Map error if it doesn't exist
         match result {
-            Ok(lease) => match &lease.spec {
-                // Inconsistent spec
-                Some(spec)
-                    if spec.holder_identity.is_none() && (spec.renew_time.is_some() || spec.acquire_time.is_some()) =>
-                {
-                    // Lease is small so cheap to clone
-                    let mut lease = lease.clone();
-                    let mut spec = spec.clone();
-                    // We enforce the missing holder_identity to a deterministic unknown identity
-                    let unknown_identity = format!("{}{}", INCONSISTENT_LEASE_HOLDER_IDENTITY_PREFIX, random_string(6));
-                    spec.holder_identity = Some(unknown_identity);
-                    // We erase renew_time to make it expired automatically
-                    // This logic mainly depends on the `sync` implementation. If
-                    // that changes, this part may need to be updated as well.
-                    spec.renew_time = None;
-                    lease.spec = Some(spec);
-
-                    Ok(lease)
-                }
-                // Consistent spec
-                Some(_) => Ok(lease),
-                // Empty spec
-                None => Ok(lease),
-            },
+            Ok(lease) => Ok(normalize(lease)),
             Err(kube::Error::Api(err)) if err.code == 404 => {
                 Err(LeaseStateError::NonexistentLease(self.lease_name.clone()))
             }
@@ -371,6 +402,102 @@ impl LeaseState {
             LeaseCreateMode::Ignore => Ok(data),
         }
     }
+}
+
+/// Expiry of a lease as seen by us, robust to clock skew and clock steps: the earliest of
+/// - the *observation bound* `observed_at + duration`: monotonic, measured from the moment we first saw
+///   the current `(holderIdentity, renewTime)` pair (like client-go's `observedTime`), so a wall-clock step
+///   or a holder clock running ahead can't make a lease look valid for longer than that;
+/// - the *wall-clock bound* `renewTime + duration + skew_margin`, translated to the monotonic clock, so a lease
+///   renewed long ago is recognized as expired right away, while a holder clock running behind ours
+///   by up to `skew_margin` can't make us consider a live lease expired.
+pub(crate) fn contender_expiry(
+    now_mono: Instant,
+    now_wall: SystemTime,
+    observed_at: Instant,
+    renew_wall: SystemTime,
+    duration: Duration,
+    skew_margin: Duration,
+) -> Instant {
+    let observation_bound = observed_at.checked_add(duration);
+    let wall_bound = renew_wall
+        .checked_add(duration)
+        .and_then(|expiry| expiry.checked_add(skew_margin))
+        .map(|expiry| expiry.duration_since(now_wall).unwrap_or(Duration::ZERO))
+        .and_then(|remaining| now_mono.checked_add(remaining));
+
+    match (observation_bound, wall_bound) {
+        (Some(observation), Some(wall)) => observation.min(wall),
+        (Some(bound), None) | (None, Some(bound)) => bound,
+        (None, None) => now_mono,
+    }
+}
+
+/// Repair an inconsistent Lease (no holder, but renew/acquire time set): enforce a deterministic
+/// unknown holder identity and erase the renew time, so the lease is seen as locked and already expired.
+/// This logic depends on [`LeaseState::apply_lease`]: if that changes, this part may need to be updated as well.
+fn normalize(mut lease: Lease) -> Lease {
+    if let Some(spec) = lease.spec.as_mut()
+        && spec.holder_identity.is_none()
+        && (spec.renew_time.is_some() || spec.acquire_time.is_some())
+    {
+        spec.holder_identity = Some(format!(
+            "{}{}",
+            INCONSISTENT_LEASE_HOLDER_IDENTITY_PREFIX,
+            random_string(6)
+        ));
+        spec.renew_time = None;
+    }
+    lease
+}
+
+/// Merge patch metadata carrying the `resourceVersion` precondition (optimistic concurrency control).
+fn occ_metadata(rv: &str) -> serde_json::Value {
+    serde_json::json!({ "resourceVersion": rv })
+}
+
+/// Conditional Merge patch that renews the lease of the current holder.
+fn renew_patch(rv: &str, now: Timestamp, duration: DurationSeconds) -> Patch<serde_json::Value> {
+    Patch::Merge(serde_json::json!({
+        "metadata": occ_metadata(rv),
+        "spec": {
+            "renewTime": MicroTime(now),
+            "leaseDurationSeconds": duration,
+        },
+    }))
+}
+
+/// Conditional Merge patch that makes `identity` the new holder of the lease.
+fn acquire_patch(
+    rv: &str,
+    now: Timestamp,
+    identity: &str,
+    duration: DurationSeconds,
+    current_transitions: i32,
+) -> Patch<serde_json::Value> {
+    Patch::Merge(serde_json::json!({
+        "metadata": occ_metadata(rv),
+        "spec": {
+            "acquireTime": MicroTime(now),
+            "renewTime": MicroTime(now),
+            "holderIdentity": identity,
+            "leaseDurationSeconds": duration,
+            "leaseTransitions": current_transitions.saturating_add(1),
+        },
+    }))
+}
+
+/// Conditional Merge patch that clears the holder-related fields of the lease.
+fn release_patch(rv: &str) -> Patch<serde_json::Value> {
+    Patch::Merge(serde_json::json!({
+        "metadata": occ_metadata(rv),
+        "spec": {
+            "acquireTime": null,
+            "renewTime": null,
+            "holderIdentity": null,
+            "leaseDurationSeconds": null,
+        },
+    }))
 }
 
 #[cfg(test)]
@@ -649,18 +776,18 @@ mod tests {
         assert!(states[0].is_expired());
         assert!(states[1].is_expired());
 
-        // Try to lock by 2nd, unsuccessfully
+        // Lock by 2nd: the expired lease is taken over in a single write
         states[1].lock(&params[1], LeaseLockOpts::Soft).await.unwrap();
         states[0].sync(LeaseLockOpts::Force).await.unwrap();
 
         assert!(states[0].is_locked());
-        assert!(states[0].is_holder(&params[0].identity));
-        assert!(states[0].is_expired());
+        assert!(!states[0].is_holder(&params[0].identity));
+        assert!(states[0].is_holder(&params[1].identity));
+        assert!(!states[0].is_expired());
 
         assert!(states[1].is_locked());
-        assert!(!states[1].is_holder(&params[1].identity));
-        assert!(states[1].is_holder(&params[0].identity));
-        assert!(states[1].is_expired());
+        assert!(states[1].is_holder(&params[1].identity));
+        assert!(!states[1].is_expired());
 
         states[0].delete().await.unwrap();
     }
@@ -792,21 +919,13 @@ mod tests {
         states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
 
         // Now states[1] holds a stale resourceVersion; a Merge patch using it must conflict.
-        let now = Timestamp::now();
-        let patch = serde_json::json!({
-            "apiVersion": "coordination.k8s.io/v1",
-            "kind": "Lease",
-            "metadata": { "resourceVersion": stale_rv },
-            "spec": {
-                "acquireTime": MicroTime(now),
-                "renewTime": MicroTime(now),
-                "holderIdentity": params[1].identity,
-                "leaseDurationSeconds": params[1].duration,
-                "leaseTransitions": states[1].transitions + 1,
-            },
-        });
-
-        let patch = Patch::Merge(patch);
+        let patch = acquire_patch(
+            stale_rv.as_deref().unwrap(),
+            Timestamp::now(),
+            &params[1].identity,
+            params[1].duration,
+            states[1].transitions,
+        );
         let result = states[1].patch(&params[1], &patch).await;
         assert!(result.is_err());
         assert!(matches!(result, Err(LeaseStateError::LockConflict)));
@@ -814,8 +933,9 @@ mod tests {
         states[0].delete().await.unwrap();
     }
 
-    /// Verifies that two states racing for an orphaned lease produce exactly one winner.
+    /// Verifies that a lock attempt based on a stale resourceVersion is rejected (no double acquisition).
     ///
+    /// The interleaving is forced sequentially to make it deterministic.
     /// Both states sync to the same resourceVersion. State 0 acquires first (advancing the RV in
     /// K8s). State 1 then attempts to acquire with the now-stale RV — K8s must return 409
     /// → LockConflict. After state 1 re-syncs it correctly observes state 0 as the holder.
@@ -842,7 +962,7 @@ mod tests {
         // Freeze states[1]'s local expiry so sync(Soft) is skipped inside lock(Soft),
         // preserving the stale RV. This replicates the race window: states[1] believes
         // it has fresh state while states[0] sneaks in ahead and advances the K8s RV.
-        states[1].expiry = SystemTime::now().checked_add(Duration::from_secs(60)).unwrap();
+        states[1].expiry = Instant::now() + Duration::from_secs(60);
 
         // States[0] acquires the orphaned lease — K8s RV advances.
         states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
@@ -863,6 +983,305 @@ mod tests {
         assert!(!states[1].is_expired());
 
         states[0].delete().await.unwrap();
+    }
+
+    /// F-01: a state that has never observed a resourceVersion must fetch the lease before any write,
+    /// even when its local expiry looks fresh (e.g. after a backward wall-clock step).
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn unsynced_state_never_writes_unconditionally() {
+        const LEASE_NAME: &str = "unsynced-state-never-writes-unconditionally-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let (params, mut states) = setup_simple_leaders_vec(LEASE_NAME, 2, true).await;
+
+        states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
+        assert!(states[0].is_holder(&params[0].identity));
+
+        // Unsynced B whose local expiry is in the future: simulates a backward clock step.
+        states[1].expiry = Instant::now() + Duration::from_secs(60);
+        let get_calls_before = states[1].faults.get_calls();
+        let result = states[1].lock(&params[1], LeaseLockOpts::Soft).await;
+        assert!(result.is_ok(), "lock must not fail: {result:?}");
+        assert_eq!(
+            states[1].faults.get_calls() - get_calls_before,
+            1,
+            "B must read the lease before deciding"
+        );
+        assert_eq!(states[1].faults.patch_calls(), 0, "B must not write to a held lease");
+        assert!(states[1].is_holder(&params[0].identity));
+
+        states[0].sync(LeaseLockOpts::Force).await.unwrap();
+        assert!(states[0].is_holder(&params[0].identity));
+
+        states[0].delete().await.unwrap();
+    }
+
+    /// F-09: a pre-0.14 replica (SSA under the shared field manager name) cannot silently take over a lease
+    /// written by the Merge/OCC protocol: the API server rejects its Apply with 409 field-manager conflict.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn ssa_apply_from_legacy_manager_conflicts_with_occ_holder() {
+        const LEASE_NAME: &str = "ssa-apply-from-legacy-manager-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let (params, mut states) = setup_simple_leaders_vec(LEASE_NAME, 1, true).await;
+        states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
+
+        let api = Api::<Lease>::namespaced(init().await, TEST_NAMESPACE);
+        let patch = serde_json::json!({
+            "apiVersion": "coordination.k8s.io/v1",
+            "kind": "Lease",
+            "spec": { "holderIdentity": "legacy" },
+        });
+        let result = api
+            .patch(
+                LEASE_NAME,
+                &PatchParams::apply("kube-lease-manager-legacy"),
+                &Patch::Apply(&patch),
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(kube::Error::Api(s)) if s.code == 409),
+            "legacy SSA must conflict, got: {result:?}"
+        );
+
+        states[0].sync(LeaseLockOpts::Force).await.unwrap();
+        assert!(states[0].is_holder(&params[0].identity));
+
+        states[0].delete().await.unwrap();
+    }
+
+    /// F-16: a holder renewing before expiry costs exactly one PATCH and no GET.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn renew_costs_single_patch_without_get() {
+        const LEASE_NAME: &str = "renew-costs-single-patch-without-get-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let (params, mut states) = setup_simple_leaders_vec(LEASE_NAME, 1, true).await;
+        states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
+        assert!(!states[0].is_expired());
+
+        let (gets, patches) = (states[0].faults.get_calls(), states[0].faults.patch_calls());
+        states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
+        assert_eq!(
+            states[0].faults.patch_calls() - patches,
+            1,
+            "renewal must be a single PATCH"
+        );
+        assert_eq!(states[0].faults.get_calls() - gets, 0, "renewal must not GET");
+        assert!(states[0].is_holder(&params[0].identity));
+        assert!(!states[0].is_expired());
+
+        states[0].delete().await.unwrap();
+    }
+
+    /// F-16: a release by a non-holder of a live foreign lease costs exactly one GET and no PATCH.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn noop_release_costs_single_get() {
+        const LEASE_NAME: &str = "noop-release-costs-single-get-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let (params, mut states) = setup_simple_leaders_vec(LEASE_NAME, 2, true).await;
+        states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
+
+        let (gets, patches) = (states[1].faults.get_calls(), states[1].faults.patch_calls());
+        states[1].release(&params[1], LeaseLockOpts::Soft).await.unwrap();
+        assert_eq!(
+            states[1].faults.get_calls() - gets,
+            1,
+            "no-op release must be a single GET"
+        );
+        assert_eq!(
+            states[1].faults.patch_calls() - patches,
+            0,
+            "no-op release must not PATCH"
+        );
+        assert!(states[1].is_holder(&params[0].identity));
+
+        states[0].delete().await.unwrap();
+    }
+
+    /// F-15: taking over an expired foreign lease is a single conditional write (no intermediate release).
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn expired_lease_takeover_is_single_patch() {
+        const LEASE_NAME: &str = "expired-lease-takeover-is-single-patch-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let (params, mut states) = setup_simple_leaders_vec(LEASE_NAME, 2, true).await;
+        states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
+        let a_transitions = states[0].transitions;
+        let a_acquire_time = states[0].get().await.unwrap().spec.unwrap().acquire_time;
+
+        sleep_secs(params[0].duration + 1).await;
+
+        let patches = states[1].faults.patch_calls();
+        states[1].lock(&params[1], LeaseLockOpts::Soft).await.unwrap();
+        assert_eq!(
+            states[1].faults.patch_calls() - patches,
+            1,
+            "takeover must be a single PATCH (a release + acquire would be two)"
+        );
+        assert!(states[1].is_holder(&params[1].identity));
+        assert!(!states[1].is_expired());
+        assert_eq!(states[1].transitions, a_transitions + 1);
+
+        let spec = states[1].get().await.unwrap().spec.unwrap();
+        assert_eq!(spec.holder_identity.as_deref(), Some(params[1].identity.as_str()));
+        assert_ne!(
+            spec.acquire_time, a_acquire_time,
+            "acquire time must be reset by the takeover"
+        );
+
+        states[0].delete().await.unwrap();
+    }
+
+    /// F-19: the observation time (base of the observation bound) is reset only when the
+    /// `(holderIdentity, renewTime)` pair changes, not on every sync or unrelated write.
+    #[tokio::test]
+    #[ignore = "needs docker"]
+    async fn observation_time_resets_only_when_holder_or_renew_time_changes() {
+        const LEASE_NAME: &str = "observation-time-resets-only-on-change-test";
+        let _dropper = LeaseDropper::new(LEASE_NAME, TEST_NAMESPACE);
+
+        let (params, mut states) = setup_simple_leaders_vec(LEASE_NAME, 2, true).await;
+        states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
+
+        // First observation
+        states[1].sync(LeaseLockOpts::Force).await.unwrap();
+        let first_observed_at = states[1].observed_at;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Same pair: no reset
+        states[1].sync(LeaseLockOpts::Force).await.unwrap();
+        assert_eq!(states[1].observed_at, first_observed_at, "re-sync must not reset");
+
+        // Unrelated write (new resourceVersion, same pair): no reset
+        let api = Api::<Lease>::namespaced(init().await, TEST_NAMESPACE);
+        let bump = serde_json::json!({ "metadata": { "annotations": { "test/bump": "1" } } });
+        api.patch(LEASE_NAME, &PatchParams::default(), &Patch::Merge(&bump))
+            .await
+            .unwrap();
+        states[1].sync(LeaseLockOpts::Force).await.unwrap();
+        assert_eq!(
+            states[1].observed_at, first_observed_at,
+            "unrelated write must not reset"
+        );
+
+        // Holder renews (new renewTime): reset. The bump above made its resourceVersion stale, so re-sync first.
+        states[0].sync(LeaseLockOpts::Force).await.unwrap();
+        states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
+        states[1].sync(LeaseLockOpts::Force).await.unwrap();
+        assert!(states[1].observed_at > first_observed_at, "renewal must reset");
+        let renewed_observed_at = states[1].observed_at;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Holder changes (release clears holder and renewTime): reset
+        states[0].release(&params[0], LeaseLockOpts::Soft).await.unwrap();
+        states[1].sync(LeaseLockOpts::Force).await.unwrap();
+        assert!(states[1].observed_at > renewed_observed_at, "holder change must reset");
+
+        states[0].delete().await.unwrap();
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+    const DURATION: Duration = Duration::from_secs(10);
+    const MARGIN: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn expiry_uses_wall_clock_for_long_dead_lease() {
+        let (now_mono, now_wall) = (Instant::now(), SystemTime::now());
+        let expiry = contender_expiry(now_mono, now_wall, now_mono, now_wall - HOUR, DURATION, MARGIN);
+        assert_eq!(expiry, now_mono, "a lease renewed an hour ago is expired at once");
+    }
+
+    #[test]
+    fn expiry_is_bounded_by_observation_when_wall_clock_steps_back() {
+        let (now_mono, now_wall) = (Instant::now(), SystemTime::now());
+        let observed_at = now_mono - Duration::from_secs(3);
+        let expiry = contender_expiry(now_mono, now_wall, observed_at, now_wall + HOUR, DURATION, MARGIN);
+        assert_eq!(expiry, observed_at + DURATION);
+    }
+
+    #[test]
+    fn expiry_waits_skew_margin_past_wall_expiry() {
+        let (now_mono, now_wall) = (Instant::now(), SystemTime::now());
+        let observed_at = now_mono - Duration::from_secs(1);
+        let expiry = contender_expiry(now_mono, now_wall, observed_at, now_wall - DURATION, DURATION, MARGIN);
+        assert_eq!(expiry, now_mono + MARGIN);
+    }
+
+    #[test]
+    fn expiry_takes_earliest_bound() {
+        let (now_mono, now_wall) = (Instant::now(), SystemTime::now());
+        let observed_at = now_mono - HOUR;
+        let expiry = contender_expiry(now_mono, now_wall, observed_at, now_wall + HOUR, DURATION, MARGIN);
+        assert_eq!(expiry, observed_at + DURATION, "observation bound is in the past");
+        assert!(expiry < now_mono);
+    }
+
+    #[test]
+    fn expiry_saturates_on_overflow() {
+        let (now_mono, now_wall) = (Instant::now(), SystemTime::now());
+        let expiry = contender_expiry(now_mono, now_wall, now_mono, now_wall, Duration::MAX, MARGIN);
+        assert!(expiry >= now_mono, "overflowing bounds must not panic");
+    }
+
+    #[test]
+    fn renew_patch_is_conditional_merge() {
+        let Patch::Merge(v) = renew_patch("42", Timestamp::now(), 7) else {
+            panic!("renew patch must be a Merge patch");
+        };
+        assert_eq!(v["metadata"]["resourceVersion"], "42");
+        assert!(v.get("apiVersion").is_none());
+        assert!(v.get("kind").is_none());
+        assert_eq!(v["spec"]["leaseDurationSeconds"], 7);
+        assert!(v["spec"]["renewTime"].is_string());
+        assert!(v["spec"].get("holderIdentity").is_none());
+        assert!(v["spec"].get("leaseTransitions").is_none());
+    }
+
+    #[test]
+    fn acquire_patch_is_conditional_merge_and_increments_transitions() {
+        let Patch::Merge(v) = acquire_patch("42", Timestamp::now(), "id", 7, 3) else {
+            panic!("acquire patch must be a Merge patch");
+        };
+        assert_eq!(v["metadata"]["resourceVersion"], "42");
+        assert!(v.get("apiVersion").is_none());
+        assert!(v.get("kind").is_none());
+        assert_eq!(v["spec"]["holderIdentity"], "id");
+        assert_eq!(v["spec"]["leaseDurationSeconds"], 7);
+        assert_eq!(v["spec"]["leaseTransitions"], 4);
+        assert!(v["spec"]["acquireTime"].is_string());
+        assert_eq!(v["spec"]["acquireTime"], v["spec"]["renewTime"]);
+    }
+
+    #[test]
+    fn acquire_patch_saturates_transitions() {
+        let Patch::Merge(v) = acquire_patch("42", Timestamp::now(), "id", 7, i32::MAX) else {
+            panic!("acquire patch must be a Merge patch");
+        };
+        assert_eq!(v["spec"]["leaseTransitions"], i32::MAX);
+    }
+
+    #[test]
+    fn release_patch_nulls_holder_fields() {
+        let Patch::Merge(v) = release_patch("42") else {
+            panic!("release patch must be a Merge patch");
+        };
+        assert_eq!(v["metadata"]["resourceVersion"], "42");
+        assert!(v.get("apiVersion").is_none());
+        assert!(v.get("kind").is_none());
+        for field in ["acquireTime", "renewTime", "holderIdentity", "leaseDurationSeconds"] {
+            assert!(v["spec"][field].is_null(), "`{field}` must be null");
+            assert!(
+                v["spec"].get(field).is_some(),
+                "`{field}` must be present as explicit null"
+            );
+        }
     }
 
     #[tokio::test]
@@ -887,19 +1306,23 @@ mod tests {
             // Initiate the states without creating the Lease again
             let (params, mut states) = setup_simple_leaders_vec(LEASE_NAME, 2, false).await;
 
-            // Lock
-            states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
-            states[1].lock(&params[1], LeaseLockOpts::Soft).await.unwrap();
-
-            // None of the states should think they are holders now since the Lease was inconsistent at first
-            // They must see it as locked and expired
-            assert!(states[0].is_locked());
-            assert!(!states[0].is_holder(&params[0].identity));
-            assert!(states[0].is_expired());
-
+            // The inconsistent Lease is seen as locked (by an unknown identity) and expired
+            states[1].sync(LeaseLockOpts::Force).await.unwrap();
             assert!(states[1].is_locked());
             assert!(!states[1].is_holder(&params[1].identity));
             assert!(states[1].is_expired());
+
+            // Lock: the 1st takes the expired lease over in a single write, the 2nd sees the fresh lock
+            states[0].lock(&params[0], LeaseLockOpts::Soft).await.unwrap();
+            states[1].lock(&params[1], LeaseLockOpts::Soft).await.unwrap();
+
+            assert!(states[0].is_locked());
+            assert!(states[0].is_holder(&params[0].identity));
+            assert!(!states[0].is_expired());
+
+            assert!(states[1].is_locked());
+            assert!(states[1].is_holder(&params[0].identity));
+            assert!(!states[1].is_expired());
 
             // Release
             states[0].release(&params[0], LeaseLockOpts::Soft).await.unwrap();

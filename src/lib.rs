@@ -3,7 +3,8 @@
 //!
 //! `kube-lease-manager` is a high-level helper to facilitate leader election using
 //! [Lease Kubernetes resource](https://kubernetes.io/docs/reference/kubernetes-api/cluster-resources/lease-v1/).
-//! It ensures that only a single instance of the lease managers holds the lock at any moment of time.
+//! It's designed to ensure that only a single instance of the lease managers holds the lock at any moment of time
+//! (see the [guarantees](#concurrency-guarantees) below).
 //!
 //! Some of the typical use cases:
 //! * automatic coordination of leader election between several instances (Pods) of Kubernetes controllers;
@@ -17,10 +18,11 @@
 //!   resource to manage all aspects of a leader election process.
 //! * Provides two different high-level approaches to lock and release lease:
 //!   fully automated or partially manual lock control.
-//! * Uses `resourceVersion`-based Optimistic Concurrency Control (OCC)
-//!   approach for conflict detection on lease state update. That facilitates conflict detection and resolution
-//!   and makes impossible concurrent locking.
-//! * Tolerate configurable time skew between nodes of the Kubernetes cluster.
+//! * Uses `resourceVersion`-based Optimistic Concurrency Control (OCC) for every Lease update,
+//!   so concurrent lock attempts based on the same state can't both succeed.
+//! * Leadership is time-bounded: a leader reports the loss of the lock when it can't confirm it in time,
+//!   even if the Kubernetes API is unreachable.
+//! * Tolerates configurable time skew between nodes of the Kubernetes cluster.
 //! * Behavioral parameters of the lease manager are easily and flexibly configurable.
 //! * Uses well-known and highly appreciated [kube](https://crates.io/crates/kube)
 //!   and [Tokio](https://crates.io/crates/tokio)
@@ -50,6 +52,41 @@
 //! The first way ensures that the lease is locked (has a holder) at any moment of time.
 //! Second makes it possible to acquire and release a lock when you need it.
 //!
+//! ## Concurrency guarantees
+//!
+//! * Every write to the Lease is a JSON Merge patch conditioned on the last observed `resourceVersion`.
+//!   The API server rejects a write based on a stale view with `409 Conflict`,
+//!   so two managers can't both acquire the lease from the same observed state.
+//!   See Kubernetes [API concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/#updates-to-existing-resources)
+//!   and [API conventions](https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#concurrency-control-and-consistency) on optimistic concurrency.
+//! * A leader stays a leader only for `duration` after its last successful renewal, measured by a monotonic clock.
+//!   When it can't renew in time (API errors, conflicts, hanging requests, a deleted Lease), it reports `false`
+//!   by that deadline.
+//! * Other managers consider a lease expired only after `renewTime + duration + grace` by their own clock,
+//!   and never later than `duration` after they last saw the lease change, so a clock skew between nodes
+//!   below `grace` doesn't lead to overlapping locks.
+//! * The guarantees hold when all writers of the Lease use this protocol,
+//!   see [upgrading from versions before 0.14.0](#upgrading-from-versions-before-0140).
+//!
+//! ## Upgrading from versions before 0.14.0
+//!
+//! <div class="warning">
+//!
+//! Versions before 0.14.0 update the Lease with Server-Side Apply and unconditional patches,
+//! which don't respect the `resourceVersion`-based protocol of 0.14.0+.
+//! While old and new versions run against the same Lease at the same time (e.g. during a rolling update),
+//! an old instance can renew, take over or clear a lock held by a new one,
+//! so two instances may consider themselves leaders for a while.
+//!
+//! To upgrade safely, never run old and new versions against the same Lease at the same time:
+//! stop all old instances before starting new ones,
+//! e.g. use the `Recreate` strategy of the Deployment for this upgrade or scale it down to zero and back.
+//!
+//! Nothing else is required: RBAC permissions are unchanged, and `managedFields` entries left by the old
+//! per-identity field managers (`kube-lease-manager-<identity>`) are harmless.
+//!
+//! </div>
+//!
 //! ## LeaseManager config
 //!
 //! The main config of the [`LeaseManager`] is a [`LeaseParams`] structure, which
@@ -66,21 +103,21 @@
 //!   the current lock holder is obliged to renew (re-confirm) its lock during this time after the last renewal.
 //!   If the holder didn't re-confirm the lock, any other `LeaseManager` instance is permitted to grab the lock.
 //!   The default value provided by `LeaseParams` is 30 seconds and may be configured.
-//! * _grace_: to avoid flapping losses of lock, the actual leaseholder tries to re-confirm (renew) lock earlier,
-//!   before it expires (before the end of the `duration` interval).
-//!   This parameter defines an interval (in seconds)
-//!   before lock expiration when the lock holder has to renew its lock.
-//!   As a side effect,
-//!   this interval can be considered as a maximum allowed time synchronization skew between nodes in the Kubernetes cluster
-//!   to avoid overlying locking.
+//! * _grace_: to avoid flapping losses of lock, the actual leaseholder renews its lock
+//!   `grace` seconds before the end of its `duration` interval.
+//!   The same interval is a clock skew margin: other managers wait additional `grace` seconds
+//!   after the lease expiration (by their own clock) before taking the lock over,
+//!   so a time synchronization skew between nodes below `grace` doesn't lead to overlapping locks.
 //!   The default value provided by `LeaseParams` is 5 seconds and may be configured.
 //! * _field_manager_:
 //!   identifier of the Kubernetes [field manager](https://kubernetes.io/docs/reference/using-api/server-side-apply/#managers)
-//!   to authorize changes of the Lease resources.
-//!   Actually, with OCC approach field manager name has no effect on conflict resolution.
+//!   recorded in the Lease's `managedFields` to attribute the changes made by the manager.
+//!   Since Lease updates are JSON Merge patches, this field manager takes ownership of the fields it changes.
+//!   It doesn't affect authorization (the API server authorizes requests by the client's credentials)
+//!   nor the conflict detection of this crate, which relies on `resourceVersion` only.
 //!   Usually it reflects application's (controller, product, etc.) name.
 //!   Default value is a name of the crate ("kube-lease-manager"). It's not mandatory,
-//!   but recommended to specify field manger name explicitly via the `LeaseParams`
+//!   but recommended to specify field manager name explicitly via the `LeaseParams`
 //!   [with_field_manager()](LeaseParams::with_field_manager) method or using [`LeaseManagerBuilder`].
 //!
 //! The next config option is a [`LeaseCreateMode`]

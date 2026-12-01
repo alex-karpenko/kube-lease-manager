@@ -37,11 +37,28 @@ pub enum LeaseManagerError {
 impl From<LeaseStateError> for LeaseManagerError {
     fn from(value: LeaseStateError) -> Self {
         match value {
-            LeaseStateError::LockConflict => unreachable!("this branch is unreachable, looks like a BUG!"),
+            // Conflicts are handled by retry loops; one escaping them is a bug, but not a reason to panic.
+            LeaseStateError::LockConflict => {
+                LeaseManagerError::InconsistentState("unexpected lock conflict escaped retry handling".into())
+            }
             LeaseStateError::KubeError(err) => LeaseManagerError::KubeError(err),
             LeaseStateError::LeaseAlreadyExists(lease) => LeaseManagerError::LeaseAlreadyExists(lease),
             LeaseStateError::NonexistentLease(lease) => LeaseManagerError::NonexistentLease(lease),
             LeaseStateError::InconsistentState(err) => LeaseManagerError::InconsistentState(err),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_conflict_maps_to_inconsistent_state_without_panic() {
+        let err = LeaseManagerError::from(LeaseStateError::LockConflict);
+        assert!(
+            matches!(&err, LeaseManagerError::InconsistentState(msg) if msg.contains("lock conflict")),
+            "unexpected mapping: {err:?}"
+        );
     }
 }

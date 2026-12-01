@@ -1,3 +1,4 @@
+pub(crate) mod faults;
 #[path = "../../tests/common/k3s.rs"]
 mod k3s;
 
