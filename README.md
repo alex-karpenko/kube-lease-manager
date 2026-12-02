@@ -77,6 +77,9 @@ Second makes it possible to acquire and release a lock when you need it.
 * The guarantees hold when all writers of the Lease use this protocol,
   see [upgrading from versions before 0.14.0](#upgrading-from-versions-before-0140).
 
+The states of the lease and the manager, the allowed transitions, their timings and the key scenarios
+are described in detail in [STATE-FLOW.md](STATE-FLOW.md).
+
 ## Upgrading from versions before 0.14.0
 
 > [!WARNING]
