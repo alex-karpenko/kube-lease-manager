@@ -44,7 +44,7 @@ impl BackoffSleep {
         tokio::time::sleep(duration).await;
     }
 
-    fn next(&mut self) -> Duration {
+    pub(crate) fn next(&mut self) -> Duration {
         self.last = self.random();
         trace!(duration = ?self.last, "next random duration requested");
         Duration::from_secs_f64(self.last)
