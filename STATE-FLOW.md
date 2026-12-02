@@ -3,8 +3,7 @@
 This document describes how `kube-lease-manager` moves a Kubernetes `Lease` and its own local state between states:
 which states exist, which transitions are allowed, under which conditions and with which timings.
 
-It's written for maintainers and reviewers, so it refers to the code (`src/state.rs`, `src/manager.rs`)
-and to the tests that cover each transition.
+It's written for maintainers and reviewers, so it refers to the code (`src/state.rs`, `src/manager.rs`).
 If you only use the crate, the [summary for library users](#summary-for-library-users) is enough.
 
 - [Summary for library users](#summary-for-library-users)
@@ -197,8 +196,7 @@ stateDiagram-v2
 
 External writes that don't touch the spec fields above (labels, annotations, `managedFields`) only bump
 `resourceVersion`. They make our next write fail with `409` once, but they don't change the observation,
-so they neither keep an abandoned lease alive nor end a live leadership
-(`leader_keeps_leadership_while_external_writer_bumps_rv`).
+so they neither keep an abandoned lease alive nor end a live leadership.
 
 ### Constructor: creation modes
 
@@ -215,9 +213,6 @@ Other API errors are returned as `KubeError`. Invalid parameters panic earlier, 
 
 The crate never re-creates a Lease that is deleted later: a manager reports the loss and then keeps returning
 `NonexistentLease` until somebody creates the Lease again.
-
-Tests: `create_lease`, `rough_create_delete`, `auto_create_with_existing_inconsistent_lease`,
-`use_existent_with_existing_inconsistent_lease`, `builder_rejects_*`, `incorrect_lease_params_*`.
 
 ---
 
@@ -252,8 +247,8 @@ Tests: `create_lease`, `rough_create_delete`, `auto_create_with_existing_inconsi
 - `resource_version == None` (never act on unconfirmed local state);
 - `now >= expiry` (a lease that looks expired is re-read before anybody acts on it).
 
-So a holder renewing on time doesn't GET at all: it uses the Lease returned by its previous PATCH
-(`renew_costs_single_patch_without_get`). A no-op `release()` costs one GET (`noop_release_costs_single_get`).
+So a holder renewing on time doesn't GET at all: it uses the Lease returned by its previous PATCH.
+A no-op `release()` costs one GET.
 
 ### Applying an observed Lease (`apply_lease`)
 
@@ -268,13 +263,13 @@ Every GET and every successful PATCH response goes through `normalize()` and `ap
 
 A change of any part of the observation restarts the contender's timer:
 
-| Change | Why it must restart the timer | Test |
-|---|---|---|
-| `renewTime` | a renewal of the current holder | `observation_time_resets_only_when_holder_or_renew_time_changes` |
-| `holderIdentity` | a new holder | same |
-| `leaseTransitions` | a new term, even if holder and `renewTime` happen to look the same (e.g. a missed re-acquisition) | `missed_reacquisition_restarts_observation`, `..._at_max_transitions` |
-| `uid` | the Lease was deleted and recreated | `recreated_lease_restarts_observation` |
-| only `resourceVersion` | **doesn't** restart it: an annotation bump must not keep an abandoned lease alive | `observation_time_resets_only_when_holder_or_renew_time_changes` |
+| Change | Why it must restart the timer |
+|---|---|
+| `renewTime` | a renewal of the current holder |
+| `holderIdentity` | a new holder |
+| `leaseTransitions` | a new term, even if holder and `renewTime` happen to look the same (e.g. a missed re-acquisition) |
+| `uid` | the Lease was deleted and recreated |
+| only `resourceVersion` | **doesn't** restart it: an annotation bump must not keep an abandoned lease alive |
 
 ### Transitions
 
@@ -309,14 +304,6 @@ flowchart TD
     V -->|Some deadline| OK["Leadership.confirm(t0, deadline)<br/>apply_lease, return Ok"]
     V -->|None| BAD["Leadership.revoke()<br/>apply_lease<br/>return InconsistentState"]
 ```
-
-Tests: `simple_soft_lock_soft_release`, `soft_lock_1st_soft_lock_2nd`, `unattended_soft_lock_1st_soft_lock_2nd`,
-`deleted_lease_state`, `update_lease_with_conflict`, `concurrent_soft_lock_occ_prevents_double_acquisition`,
-`unsynced_state_never_writes_unconditionally`, `rejected_resource_version_is_not_reused`,
-`empty_resource_version_is_rejected`, `expired_lease_takeover_is_single_patch`,
-`unattended_inconsistent_lease_soft_lock_release`, `renew_patch_is_conditional_merge`,
-`acquire_patch_is_conditional_merge_and_increments_transitions`, `acquire_patch_wraps_transitions`,
-`release_patch_nulls_holder_fields`.
 
 ---
 
@@ -353,11 +340,6 @@ A successful acquire/renew PATCH confirms our leadership only if the **stored** 
 
 Then `deadline = t0 + min(duration, stored duration)`.
 
-Tests: `confirmed_deadline_uses_requested_duration`, `confirmed_deadline_is_capped_by_stored_duration`,
-`confirmed_deadline_rejects_unconfirmed_responses`, `confirmed_deadline_requires_advanced_renew_time_on_renewal`,
-`confirmed_deadline_requires_stored_transitions_on_acquisition`,
-`renewal_without_advanced_renew_time_does_not_extend_leadership`, `leadership_deadline_follows_stored_duration`.
-
 ### Transitions
 
 | # | From | Event | Condition | To | Announced on the revocation channel |
@@ -381,9 +363,6 @@ stateDiagram-v2
     Valid --> None: L2 revoke, L3 observe
     Lapsed --> None: L2 revoke, L3 observe
 ```
-
-Tests: `read_with_shorter_stored_duration_caps_leadership`, `read_without_renew_time_revokes_leadership`,
-`confirm_announces_an_earlier_deadline_only`, `bounded_wakes_up_when_deadline_moves_earlier`.
 
 ---
 
@@ -487,8 +466,7 @@ stateDiagram-v2
     Releasing --> [*]: release() result, Ok(manager) or Err
 ```
 
-- The channel starts with the **current** leadership, not the last published value
-  (`watch_after_manual_release_starts_with_false`, `watch_restarted_after_shutdown_starts_with_false`).
+- The channel starts with the **current** leadership, not the last published value.
 - Errors are logged and retried. The backoff is bounded by the leadership, so a leader's loss is still published
   on time.
 - Closing all receivers cancels the pending `changed()` and releases the lease.
@@ -519,18 +497,10 @@ flowchart TD
 ```
 
 - The leadership is revoked **before** the PATCH is sent: once sent, it may be applied even if the response
-  is lost, and another manager may take the lease right away (`release_with_lost_response_does_not_keep_leadership`).
+  is lost, and another manager may take the lease right away.
 - An expired lock of another identity is cleared too (it's free for anybody anyway). A free lease looks expired,
   so releasing it sends a harmless conditional PATCH.
-- A `changed()` sleeping until `renew_at` won't undo a release: it skips the renewal when the term changed
-  (`release_during_renewal_sleep_is_reported_before_reacquire`).
-
-Tests: `release_is_noop_when_not_holder_after_force_sync`, `release_soft_skips_patch_when_fresh_lock_exists`,
-`release_does_not_panic_when_lock_stolen_concurrently`, `release_conflict_then_other_holder_returns_ok`,
-`release_conflict_then_still_holder_retries_and_releases`, `release_propagates_refresh_error_after_conflict`,
-`release_gives_up_after_lease_duration_under_persistent_conflicts`, `release_gives_up_when_retry_io_stalls_after_conflict`,
-`release_of_deleted_lease_is_ok`, `release_is_ok_when_patch_finds_lease_deleted`,
-`changed_reports_expiry_while_release_is_stalled`.
+- A `changed()` sleeping until `renew_at` won't undo a release: it skips the renewal when the term changed.
 
 ---
 
@@ -548,8 +518,7 @@ Tests: `release_is_noop_when_not_holder_after_force_sync`, `release_soft_skips_p
 | Lapsed | Held by us (maybe taken over already) | Held by self or Unsynced | Lapsed | `false` |
 
 A 409 only invalidates the `resourceVersion`: if our leadership is still valid, it stays valid until the forced
-re-read shows otherwise or the deadline passes. This is how a leader survives unrelated writes
-(`leader_keeps_leadership_while_external_writer_bumps_rv`).
+re-read shows otherwise or the deadline passes. This is how a leader survives unrelated writes.
 
 ---
 
@@ -581,8 +550,6 @@ sequenceDiagram
     Note over A: changed() returns true
 ```
 
-Tests: `single_manager_changed_loop`, `single_manager_watcher_step`, `create_lease`.
-
 ## 2. Steady renewal
 
 ```mermaid
@@ -606,14 +573,11 @@ gantt
         renew_at 3 to deadline 3 : crit, 75, 80
 ```
 
-- A sleeps until `renew_at = deadline - grace` and sends one conditional renew PATCH, with no GET
-  (`renew_costs_single_patch_without_get`).
-- The new `renewTime` is at least 1 µs later than the previous one, even after a backward clock step
-  (`next_renew_time_*`).
+- A sleeps until `renew_at = deadline - grace` and sends one conditional renew PATCH, with no GET.
+- The new `renewTime` is at least 1 µs later than the previous one, even after a backward clock step.
 - Contenders see the new `renewTime`, so their `observed_at` resets and their expiry moves to `observed_at + 30`.
 - If the term is shortened by the API server (stored duration `< duration`), the lead is `min(grace, term / 2)`:
-  a renewal still has time to complete, and renewals happen at most twice per term
-  (`renew_at_*`, `renewals_stay_spaced_with_*`, `leadership_is_continuous_with_short_grace_and_shortened_stored_duration`).
+  a renewal still has time to complete, and renewals happen at most twice per term.
 
 ## 3. Takeover of an abandoned lease
 
@@ -656,10 +620,8 @@ gantt
 ```
 
 - A new manager always waits a full `duration` from its **first** observation, even if `renewTime`
-  looks old by its local clock (`contender_does_not_take_over_after_wall_clock_jump`).
-- The takeover is a single conditional write: no release + acquire, no random sleep
-  (`expired_lease_takeover_is_single_patch`, `two_managers_1st_expires_then_2nd_locks`,
-  `many_managers_1st_expires_then_someone_locks`).
+  looks old by its local clock.
+- The takeover is a single conditional write: no release + acquire, no random sleep.
 
 ## 4. Two contenders take over at the same time
 
@@ -680,8 +642,6 @@ sequenceDiagram
     Note over C: new observation, observed_at := now<br/>leadership unchanged → conflict backoff
     Note over C: Watching until observed_at + 30
 ```
-
-Tests: `concurrent_soft_lock_occ_prevents_double_acquisition`, `watcher_step_does_not_steal_fresh_lock_with_stale_local_state`.
 
 ## 5. Conflict caused by an unrelated write
 
@@ -705,9 +665,8 @@ sequenceDiagram
     Note over A: confirm(new t0), still Leader
 ```
 
-If the forced re-read shows another holder, Layer 3 is revoked and `changed()` returns `false` before any backoff
-(`changed_reports_loss_before_conflict_backoff`). If the re-read fails, the error is returned
-(`changed_propagates_refresh_error_after_conflict`).
+If the forced re-read shows another holder, Layer 3 is revoked and `changed()` returns `false` before any backoff.
+If the re-read fails, the error is returned.
 
 ## 6. The leader can't renew (API errors, persistent conflicts, hanging request)
 
@@ -744,9 +703,6 @@ gantt
         expiry, takeover                  : crit, milestone, 32, 32
 ```
 
-Tests: `leader_steps_down_when_renewals_fail_with_api_errors`, `leader_steps_down_under_persistent_renew_conflicts`,
-`leader_steps_down_when_renew_request_hangs`.
-
 ## 7. Release
 
 ```mermaid
@@ -776,11 +732,7 @@ Variants:
   until a new write confirms it.
 - **`release()` during the renewal sleep**: the renewal is skipped because the Layer 3 term changed, and the pending
   `changed()` reports `false` before it can re-acquire.
-- **Stalled release**: a concurrent `changed()` still reports `false` at the deadline
-  (`changed_reports_expiry_while_release_is_stalled`).
-
-Tests: `two_managers_1st_releases_then_2nd_locks`, `soft_lock_1st_soft_release_2nd`, `soft_lock_1st_force_release_2nd`
-and the `release_*` tests listed in Layer 4.
+- **Stalled release**: a concurrent `changed()` still reports `false` at the deadline.
 
 ## 8. The Lease is deleted
 
@@ -801,10 +753,7 @@ sequenceDiagram
 ```
 
 The crate doesn't re-create the Lease. When it's created again, it has a new `uid`, so every contender restarts
-its observation (`recreated_lease_restarts_observation`).
-
-Tests: `leader_steps_down_when_lease_deleted`, `changed_reports_loss_when_conflict_refresh_finds_lease_deleted`,
-`deleted_lease_state`.
+its observation.
 
 ## 9. Restart with the same identity
 
@@ -824,23 +773,21 @@ sequenceDiagram
 ```
 
 The restarted manager doesn't trust a term it hasn't confirmed itself. If somebody took the lease in between,
-the renewal fails with 409 and the manager continues as a contender
-(`restarted_holder_with_same_identity_regains_leadership_promptly`).
+the renewal fails with 409 and the manager continues as a contender.
 
 ## 10. Clock steps and clock skew
 
 - Contenders never compare `renewTime` with their wall clock: a forward step on B doesn't make A's lease look
-  expired (`contender_does_not_take_over_after_wall_clock_jump`).
+  expired.
 - The leader's deadline and `renew_at` are monotonic: a wall-clock step on A doesn't change them.
 - A backward step on A doesn't produce a repeated `renewTime`: `next_renew_time()` is at least 1 µs after the
-  previous one, so contenders still see every renewal (`next_renew_time_advances_on_backward_clock_step`).
+  previous one, so contenders still see every renewal.
 
 ## 11. Inconsistent Lease written by another tool
 
 A Lease without `holderIdentity` but with `renewTime`/`acquireTime` is normalized to a random
 `inconsistent-identity-*` holder without `renewTime`, so it looks held and already expired. Any manager can
-acquire it or release it with a conditional write
-(`unattended_inconsistent_lease_soft_lock_release`, `manager_read_inconsistent_lease_then_release_and_lock`).
+acquire it or release it with a conditional write.
 
 ---
 
