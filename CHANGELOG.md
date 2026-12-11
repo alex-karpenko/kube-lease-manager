@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.13.3] - 2026-12-11
+### Details
+#### Changed
+- Bump rustls dev-dependency to 0.23.48 and switch test crypto provider from ring to aws-lc-rs by @alex-karpenko in [#39](https://github.com/alex-karpenko/kube-lease-manager/pull/39)
+
 ## [0.13.2] - 2026-11-27
 ### Details
 #### Changed
@@ -150,6 +155,7 @@ All notable changes to this project will be documented in this file.
 ## New Contributors
 * @alex-karpenko made their first contribution
 
+[0.13.3]: https://github.com/alex-karpenko/kube-lease-manager/compare/v0.13.2..v0.13.3
 [0.13.2]: https://github.com/alex-karpenko/kube-lease-manager/compare/v0.13.1..v0.13.2
 [0.13.1]: https://github.com/alex-karpenko/kube-lease-manager/compare/v0.13.0..v0.13.1
 [0.13.0]: https://github.com/alex-karpenko/kube-lease-manager/compare/v0.12.0..v0.13.0
