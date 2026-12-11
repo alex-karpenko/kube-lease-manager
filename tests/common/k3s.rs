@@ -114,7 +114,7 @@ impl K3s {
 
     pub async fn get_client(container: &ContainerAsync<K3s>) -> anyhow::Result<kube::Client> {
         if CryptoProvider::get_default().is_none() {
-            rustls::crypto::ring::default_provider()
+            rustls::crypto::aws_lc_rs::default_provider()
                 .install_default()
                 .expect("Error initializing rustls provider");
         }
@@ -145,7 +145,7 @@ impl K3s {
 #[allow(dead_code)] // actually it's not dead
 pub async fn create_client_from_kubeconfig_yaml(yaml: &str) -> anyhow::Result<kube::Client> {
     if CryptoProvider::get_default().is_none() {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
             .expect("Error initializing rustls provider");
     }
