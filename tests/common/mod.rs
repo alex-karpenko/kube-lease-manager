@@ -31,7 +31,7 @@ async fn get_k3s_cluster() -> &'static RwLock<Option<ContainerAsync<K3s>>> {
     K3S_CLUSTER_CONTAINER
         .get_or_init(|| async {
             if rustls::crypto::CryptoProvider::get_default().is_none() {
-                rustls::crypto::ring::default_provider()
+                rustls::crypto::aws_lc_rs::default_provider()
                     .install_default()
                     .expect("Error initializing rustls provider");
             }
