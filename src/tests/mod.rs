@@ -38,7 +38,7 @@ pub(crate) async fn init_crypto_provider() {
     CRYPTO_PROVIDER_INITIALIZED
         .get_or_init(|| async {
             if rustls::crypto::CryptoProvider::get_default().is_none() {
-                rustls::crypto::ring::default_provider()
+                rustls::crypto::aws_lc_rs::default_provider()
                     .install_default()
                     .expect("Error initializing rustls provider");
             }
